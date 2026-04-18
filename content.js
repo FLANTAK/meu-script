@@ -8,9 +8,9 @@
 
     const CONFIG = {
         owner: 'FLANTAK',
-        repo: 'sniper-modulos',
+        repo: 'meu-script',
         branch: 'main',
-        rawBase: 'https://raw.githubusercontent.com/FLANTAK/sniper-modulos/main/'
+        rawBase: 'https://raw.githubusercontent.com/FLANTAK/meu-script/main/modulos/'
     };
 
     const MODULOS = {

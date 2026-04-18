@@ -1,0 +1,2562 @@
+TODOS ESTÃO NA VERSÃO TAMPERMONKEY
+
+SCRAPING
+
+// ==UserScript==
+// @name         🤖 99Freelas Scraping Agendado + Sheets
+// @namespace    http://tampermonkey.net/
+// @version      4.0.0
+// @description  Painel unificado com integração Google Sheets automática
+// @author       Robô 99Freelas
+// @match        *://www.99freelas.com.br/*
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_addStyle
+// @grant        GM_notification
+// @grant        GM_xmlhttpRequest
+// @grant        GM_setClipboard
+// @run-at       document-end
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    // =========================================================
+    //  MÓDULO 1 — SCRAPING (Original modificado para webhook)
+    // =========================================================
+
+    const LISTAS = {
+        1: { urls: Array.from({length: 14}, (_, i) => i === 0 ? 'https://www.99freelas.com.br/projects?order=numero-de-propostas-menor&data-da-publicacao=menos-de-3-dias-atras' : `https://www.99freelas.com.br/projects?order=numero-de-propostas-menor&data-da-publicacao=menos-de-3-dias-atras&page=${i+1}`) },
+        2: { urls: Array.from({ length: 30 }, (_, i) => `https://www.99freelas.com.br/projects?order=mais-recentes&page=${47 + i}`) },
+        3: { urls: Array.from({ length: 21 }, (_, i) => `https://www.99freelas.com.br/projects?order=mais-recentes&data-da-publicacao=menos-de-3-dias-atras&page=${12 + i}`) }
+    };
+
+    const PALAVRAS_PROIBIDAS_CATEGORIA    = ['advogados', 'leis', 'advogado', 'engenharia', 'arquitetura', 'administração', 'contabilidade'];
+    const PALAVRAS_PROIBIDAS_SUBCATEGORIA = ['contabilidade', 'engenharia', 'arquitetura'];
+    const PALAVRAS_PROIBIDAS_TITULO       = ['videomaker', 'filmmaker', 'presencial', 'sb', 'nópolis', 'porto alegre'];
+    const MAX_PROPOSTAS = 20;
+
+    function contemPalavra(texto, lista) { return lista.some(p => texto.toLowerCase().includes(p)); }
+
+    function deveExcluir(vaga) {
+        if (!vaga.txtDuvidasHref || vaga.txtDuvidasHref.trim() === '') return true;
+        const p = parseInt(vaga.propostas);
+        if (!isNaN(p) && p > MAX_PROPOSTAS) return true;
+        if (contemPalavra(vaga.categoria, PALAVRAS_PROIBIDAS_CATEGORIA)) return true;
+        if (contemPalavra(vaga.subcategoria, PALAVRAS_PROIBIDAS_SUBCATEGORIA)) return true;
+        if (contemPalavra(vaga.titulo, PALAVRAS_PROIBIDAS_TITULO)) return true;
+        return false;
+    }
+
+    function fetchPagina(url) {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({ method: 'GET', url: url, onload: (res) => resolve(res.responseText), onerror: reject });
+        });
+    }
+
+    function extrairLinksDeListagem(html) {
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        return Array.from(doc.querySelectorAll('a[href*="/project/"], a[href*="/projeto/"]'))
+            .map(a => a.href).filter(href => href.includes('/project/') || href.includes('/projeto/'));
+    }
+
+    function extrairDadosVaga(html, urlVaga) {
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        const titulo = doc.querySelector('span.nomeProjeto')?.textContent.trim() || '';
+        const linkPergEl = doc.querySelector('p.txt-duvidas a');
+        const txtDuvidasHref = linkPergEl ? 'https://www.99freelas.com.br' + linkPergEl.getAttribute('href') : '';
+        const txtDuvidas = linkPergEl ? linkPergEl.textContent.trim() : '';
+        let propostas = '', categoria = '', subcategoria = '';
+        doc.querySelectorAll('tr').forEach(tr => {
+            const label = tr.querySelector('th')?.textContent.trim().toLowerCase();
+            const val = tr.querySelector('td')?.textContent.trim();
+            if (label === 'propostas:') propostas = val;
+            if (label === 'categoria:') categoria = val;
+            if (label === 'subcategoria:') subcategoria = val;
+        });
+        return { url: urlVaga, titulo, txtDuvidas, txtDuvidasHref, propostas, categoria, subcategoria };
+    }
+
+    async function processarComConcorrencia(lista, fn, concorrencia, onProgresso) {
+        const resultados = []; let indice = 0, concluidos = 0;
+        async function worker() {
+            while (indice < lista.length) {
+                const atual = indice++;
+                try { resultados[atual] = await fn(lista[atual]); } catch(e) {}
+                concluidos++; if(onProgresso) onProgresso(concluidos, lista.length);
+            }
+        }
+        await Promise.all(Array.from({length: concorrencia}, worker));
+        return resultados.filter(Boolean);
+    }
+
+    // Função executora do scraping
+    async function executarLista(numLista, automatico = false) {
+        const lista = LISTAS[numLista];
+        setStatusScrap(`⏳ Buscando páginas (Lista ${numLista})...`);
+
+        let todasUrls = [];
+        for (const url of lista.urls) {
+            try { const html = await fetchPagina(url); todasUrls = todasUrls.concat(extrairLinksDeListagem(html)); } catch(e) {}
+        }
+        const urlsUnicas = [...new Set(todasUrls)];
+        setStatusScrap(`✅ ${urlsUnicas.length} vagas. Iniciando scraping...`);
+
+        const vagas = await processarComConcorrencia(urlsUnicas, async (url) => {
+            const html = await fetchPagina(url); return extrairDadosVaga(html, url);
+        }, 5, (feitos, total) => setStatusScrap(`🔍 Scraping: ${feitos}/${total}...`));
+
+        const vagasFiltradas = vagas.filter(v => !deveExcluir(v));
+        setStatusScrap(`✅ Pronto! ${vagasFiltradas.length} vagas filtradas.`);
+
+        const cabecalho = 'URLS\tnomeProjeto\ttxt-duvidas\ttxt-duvidas href\tpropostas\tcategorias\tsubcategorias';
+        const linhas = vagasFiltradas.map(v => [v.url, v.titulo, v.txtDuvidas, v.txtDuvidasHref, v.propostas, v.categoria, v.subcategoria].join('\t'));
+        const TSV = [cabecalho, ...linhas].join('\n');
+
+        document.getElementById('f99-textarea').value = TSV;
+        document.getElementById('f99-resultado').style.display = 'block';
+
+        // SE FOR AUTOMÁTICO, ENVIA PRO GOOGLE SHEETS
+        if (automatico) {
+            enviarParaGoogleSheets(TSV);
+        }
+    }
+
+    function setStatusScrap(msg) { document.getElementById('f99-status').textContent = msg; }
+
+    // =========================================================
+    //  MÓDULO INTEGRAÇÃO SHEETS (NOVO)
+    // =========================================================
+
+    function enviarParaGoogleSheets(tsvData) {
+        const webhookUrl = GM_getValue('robo99_webhook_url', '');
+        if (!webhookUrl || webhookUrl === '') {
+            setStatusScrap('❌ Falha: URL do Webhook Sheets não configurada.');
+            return;
+        }
+
+        setStatusScrap('🚀 Enviando dados para o Google Sheets...');
+
+        GM_xmlhttpRequest({
+            method: 'POST',
+            url: webhookUrl,
+            headers: { 'Content-Type': 'application/json' },
+            data: JSON.stringify({ vagas: tsvData }),
+            onload: function(response) {
+                setStatusScrap('✅ Salvo no Google Sheets com sucesso!');
+                GM_notification({ title: '🤖 Robô 99Freelas', text: 'Vagas salvas no Sheets automaticamente!', timeout: 5000 });
+            },
+            onerror: function(err) {
+                setStatusScrap('❌ Erro ao enviar para o Sheets.');
+            }
+        });
+    }
+
+    // Loop de checagem a cada 1 minuto
+    setInterval(() => {
+        const horaAgendada = GM_getValue('robo99_hora_agendada', '');
+        const listaAgendada = GM_getValue('robo99_lista_agendada', '1');
+        const dataHoje = new Date().toLocaleDateString('pt-BR');
+        const ultimaDataRodou = GM_getValue('robo99_ultima_data_rodou', '');
+
+        if (!horaAgendada || horaAgendada === '') return; // Se não tiver hora, não faz nada
+
+        const agora = new Date();
+        const horaAtual = String(agora.getHours()).padStart(2, '0') + ':' + String(agora.getMinutes()).padStart(2, '0');
+
+        if (horaAtual === horaAgendada && ultimaDataRodou !== dataHoje) {
+            console.log('[🤖 Robô] Iniciando automação agendada...');
+            GM_setValue('robo99_ultima_data_rodou', dataHoje); // Marca que rodou hoje para não rodar duplo
+            executarLista(listaAgendada, true);
+        }
+    }, 60000);
+
+    // =========================================================
+    //  INJEÇÃO DA INTERFACE (MÓDULOS UNIDOS)
+    // =========================================================
+
+    GM_addStyle(`
+        #f99-container { position: fixed; bottom: 20px; left: 20px; z-index: 999999; width: 320px; background: #1a1a2e; border: 1px solid #333; border-radius: 12px; box-shadow: 0 8px 32px rgba(0,0,0,0.5); font-family: 'Segoe UI', sans-serif; font-size: 13px; color: #f0f0f0; overflow: hidden; }
+        #f99-header { background: #16213e; padding: 10px 14px; display: flex; justify-content: space-between; align-items: center; cursor: pointer; border-bottom: 1px solid #333; }
+        #f99-header span { font-weight: bold; font-size: 14px; }
+        #f99-body { padding: 12px; max-height: 80vh; overflow-y: auto;}
+        .f99-btn-lista { display: block; width: 100%; padding: 9px 12px; margin-bottom: 8px; border: none; border-radius: 8px; color: white; font-weight: bold; font-size: 12px; cursor: pointer; text-align: left; }
+        .f99-btn-lista:hover { opacity: 0.85; }
+        #f99-status { margin-top: 8px; padding: 8px 10px; background: #0f3460; border-radius: 6px; font-size: 11px; color: #ccc; }
+        #f99-resultado { display: none; margin-top: 10px; }
+        #f99-textarea { width: 100%; height: 80px; background: #0d1117; border: 1px solid #333; color: #a8ff78; font-size: 10px; padding: 6px; }
+        .box-auto { background: #0f0f23; border: 1px solid #4caf50; padding: 10px; border-radius: 8px; margin-top: 10px;}
+        .box-auto input, .box-auto select { width: 100%; background: #1a1a2e; color: #fff; border: 1px solid #555; padding: 5px; margin-top: 4px; margin-bottom: 8px; border-radius: 4px;}
+        .box-auto button { width: 100%; background: #4caf50; color: white; border: none; padding: 6px; border-radius: 4px; cursor: pointer; font-weight: bold;}
+    `);
+
+    function inicializarPainelScraping() {
+        if (!window.location.pathname.includes('/projects') && !window.location.pathname.includes('/project')) return;
+
+        const container = document.createElement('div');
+        container.id = 'f99-container';
+        container.innerHTML = `
+            <div id="f99-header"><span>⚡ 99F Scraping & Sheets</span><button id="f99-minimizar" style="background:none;border:none;color:#aaa;cursor:pointer;">−</button></div>
+            <div id="f99-body">
+                <button class="f99-btn-lista" id="f99-btn-1" style="background:#e53935">🔴 Lista 01 — Menor prop + Urgente</button>
+                <button class="f99-btn-lista" id="f99-btn-2" style="background:#1565C0">🔵 Lista 02 — Mais recentes (p.47–76)</button>
+                <button class="f99-btn-lista" id="f99-btn-3" style="background:#2e7d32">🟢 Lista 03 — Recentes + até 3 dias</button>
+
+                <div id="f99-status">Escolha uma lista ou aguarde agendamento.</div>
+
+                <div id="f99-resultado">
+                    <textarea id="f99-textarea" readonly></textarea>
+                    <button id="f99-btn-enviar-sheets" style="width:100%; padding:8px; background:#00b894; border:none; color:white; border-radius:5px; margin-top:5px; cursor:pointer;">📤 Enviar para Sheets Agora</button>
+                </div>
+
+                <div class="box-auto">
+                    <span style="color:#4caf50; font-weight:bold; font-size:11px;">⏰ AUTOMAÇÃO DIÁRIA</span><br>
+                    <label style="font-size:10px;">URL Webhook (App Script):</label>
+                    <input type="text" id="auto-webhook" placeholder="https://script.google.com/macros/s/..." value="${GM_getValue('robo99_webhook_url', '')}">
+
+                    <div style="display:flex; gap:10px;">
+                        <div style="flex:1;">
+                            <label style="font-size:10px;">Hora (HH:MM):</label>
+                            <input type="time" id="auto-hora" value="${GM_getValue('robo99_hora_agendada', '')}">
+                        </div>
+                        <div style="flex:1;">
+                            <label style="font-size:10px;">Lista:</label>
+                            <select id="auto-lista">
+                                <option value="1" ${GM_getValue('robo99_lista_agendada', '1') === '1' ? 'selected' : ''}>Lista 01</option>
+                                <option value="2" ${GM_getValue('robo99_lista_agendada', '1') === '2' ? 'selected' : ''}>Lista 02</option>
+                                <option value="3" ${GM_getValue('robo99_lista_agendada', '1') === '3' ? 'selected' : ''}>Lista 03</option>
+                            </select>
+                        </div>
+                    </div>
+                    <button id="auto-salvar">Salvar Agendamento</button>
+                </div>
+            </div>`;
+        document.body.appendChild(container);
+
+        // Ações dos botões manuais
+        document.getElementById('f99-btn-1').addEventListener('click', () => executarLista(1, false));
+        document.getElementById('f99-btn-2').addEventListener('click', () => executarLista(2, false));
+        document.getElementById('f99-btn-3').addEventListener('click', () => executarLista(3, false));
+
+        // Envio manual para o sheets do resultado atual
+        document.getElementById('f99-btn-enviar-sheets').addEventListener('click', () => {
+            const data = document.getElementById('f99-textarea').value;
+            enviarParaGoogleSheets(data);
+        });
+
+        // Salvar Agendamento
+        document.getElementById('auto-salvar').addEventListener('click', () => {
+            GM_setValue('robo99_webhook_url', document.getElementById('auto-webhook').value);
+            GM_setValue('robo99_hora_agendada', document.getElementById('auto-hora').value);
+            GM_setValue('robo99_lista_agendada', document.getElementById('auto-lista').value);
+            GM_setValue('robo99_ultima_data_rodou', ''); // Reseta a data para testar no dia
+            document.getElementById('auto-salvar').textContent = "✅ Salvo!";
+            setTimeout(() => document.getElementById('auto-salvar').textContent = "Salvar Agendamento", 2000);
+        });
+
+        let minimizado = false;
+        document.getElementById('f99-minimizar').addEventListener('click', () => {
+            minimizado = !minimizado;
+            document.getElementById('f99-body').style.display = minimizado ? 'none' : 'block';
+            document.getElementById('f99-minimizar').textContent = minimizado ? '+' : '−';
+        });
+    }
+
+    if (document.readyState === 'loading') { document.addEventListener('DOMContentLoaded', inicializarPainelScraping); }
+    else { inicializarPainelScraping(); }
+
+})();
+
+
+
+DISPARO
+
+// ==UserScript==
+// @name         🚀 99Freelas — Disparo Automático
+// @namespace    http://tampermonkey.net/
+// @version      1.0.0
+// @description  Lê vagas da Etapa 4 (Google Sheets), dispara propostas em sequência e marca onde parou
+// @author       Robô 99Freelas
+// @match        *://www.99freelas.com.br/*
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_addStyle
+// @grant        GM_notification
+// @grant        GM_xmlhttpRequest
+// @run-at       document-end
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    // =========================================================
+    //  CONFIGURAÇÃO — altere apenas aqui se precisar
+    // =========================================================
+
+    const WEBAPP_URL = 'https://script.google.com/macros/s/AKfycbwGHLGz15vghY48KKP9wT8vTokBwgVxhpdO6QtzGI5DCzSDx0xYlhZLhUSRPJ8RVEwS_A/exec';
+
+    const SCRIPT_PADRAO =
+        'Opa, tudo bem?\n\n' +
+        'Precisa pra quando? Dá pra te entregar essa demanda em 4-5 dias (ou menos), ' +
+        'dependendo do escopo do projeto\n\n' +
+        'Me chama no WhatsApp se tiver interesse: +5519988107330';
+
+    const DELAY_PADRAO = 2500;
+
+    const FRASES_SEM_CREDITO = [
+        'não há conexões disponíveis suficientes',
+        'créditos insuficientes',
+        'sem créditos',
+        'você não possui créditos',
+        'saldo insuficiente',
+        'não possui saldo'
+    ];
+
+    // Chaves GM — prefixo único para não colidir com outros scripts
+    const K_SCRIPT  = 'd99_script';
+    const K_FILA    = 'd99_fila';      // [{linha, link, nome}]
+    const K_INDICE  = 'd99_indice';
+    const K_RODANDO = 'd99_rodando';
+    const K_LOG     = 'd99_log';
+    const K_DELAY   = 'd99_delay';
+
+    // =========================================================
+    //  UTILITÁRIOS
+    // =========================================================
+
+    const sleep    = ms => new Promise(r => setTimeout(r, ms));
+    const log99    = msg => console.log(`[🚀 Disparo99] ${msg}`);
+
+    function estaNaPaginaDeVaga() {
+        return /\/(project|job|vaga)\//i.test(window.location.pathname);
+    }
+
+    function temAvisoSemCredito() {
+        const txt = (document.body?.innerText || '').toLowerCase();
+        return FRASES_SEM_CREDITO.some(f => txt.includes(f.toLowerCase()));
+    }
+
+    function aguardarElemento(seletor, ms = 8000) {
+        return new Promise((resolve, reject) => {
+            const el = document.querySelector(seletor);
+            if (el) { resolve(el); return; }
+            const obs = new MutationObserver(() => {
+                const found = document.querySelector(seletor);
+                if (found) { obs.disconnect(); resolve(found); }
+            });
+            obs.observe(document.body, { childList: true, subtree: true });
+            setTimeout(() => { obs.disconnect(); reject(new Error('Timeout: ' + seletor)); }, ms);
+        });
+    }
+
+    async function destacar(el) {
+        const orig = el.style.outline;
+        el.style.outline = '3px solid #e94560';
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        await sleep(400);
+        el.style.outline = orig;
+    }
+
+    function encontrarTextarea() {
+        return (
+            document.querySelector('textarea') ||
+            document.querySelector('#mensagem') ||
+            document.querySelector('textarea[name*="mensagem"]') ||
+            document.querySelector('textarea[name*="proposta"]') ||
+            document.querySelector('textarea[name*="pergunta"]') ||
+            document.querySelector('.form-control textarea') ||
+            document.querySelector('form textarea')
+        );
+    }
+
+    function encontrarBotaoEnviar() {
+        return Array.from(document.querySelectorAll('button, input[type="submit"], .btn')).find(b => {
+            const txt = (b.innerText || b.value || b.getAttribute('aria-label') || '').toLowerCase();
+            return txt.includes('enviar') || txt.includes('perguntar') || txt.includes('send') || txt.includes('responder');
+        });
+    }
+
+    async function preencherCampo(campo, texto) {
+        campo.focus();
+        campo.value = texto;
+        ['input','change'].forEach(ev => campo.dispatchEvent(new Event(ev, { bubbles: true })));
+        ['keydown','keypress','keyup'].forEach(ev => campo.dispatchEvent(new KeyboardEvent(ev, { bubbles: true, key: 'a' })));
+    }
+
+    // =========================================================
+    //  ESTADO
+    // =========================================================
+
+    let estado = {
+        rodando: false,
+        pausado: false,
+        fila: [],    // [{linha, link, nome}]
+        indice: 0,
+        logItens: [],
+        delay: DELAY_PADRAO
+    };
+
+    function salvar() {
+        GM_setValue(K_FILA,    JSON.stringify(estado.fila));
+        GM_setValue(K_INDICE,  estado.indice);
+        GM_setValue(K_RODANDO, estado.rodando ? '1' : '0');
+        GM_setValue(K_LOG,     JSON.stringify(estado.logItens));
+        GM_setValue(K_DELAY,   estado.delay);
+    }
+
+    function carregar() {
+        try {
+            estado.fila     = JSON.parse(GM_getValue(K_FILA,    '[]'));
+            estado.indice   = parseInt(GM_getValue(K_INDICE,  0)) || 0;
+            estado.rodando  = GM_getValue(K_RODANDO, '0') === '1';
+            estado.logItens = JSON.parse(GM_getValue(K_LOG,     '[]'));
+            estado.delay    = parseInt(GM_getValue(K_DELAY, DELAY_PADRAO)) || DELAY_PADRAO;
+        } catch(e) { limparEstado(); }
+    }
+
+    function limparEstado() {
+        GM_setValue(K_FILA, '[]'); GM_setValue(K_INDICE, 0);
+        GM_setValue(K_RODANDO, '0');
+        estado.fila = []; estado.indice = 0;
+        estado.rodando = false; estado.pausado = false;
+    }
+
+    // =========================================================
+    //  COMUNICAÇÃO COM GOOGLE SHEETS
+    // =========================================================
+
+    function requisicaoGM(method, url, dados) {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method,
+                url,
+                headers: { 'Content-Type': 'application/json' },
+                data: dados ? JSON.stringify(dados) : undefined,
+                onload:   r => { try { resolve(JSON.parse(r.responseText)); } catch(e) { resolve({}); } },
+                onerror:  () => reject(new Error('Falha na requisição')),
+                ontimeout: () => reject(new Error('Timeout'))
+            });
+        });
+    }
+
+    async function buscarVagasDaPlanilha() {
+        adicionarLog('📡 Buscando vagas da Etapa 4...');
+        const dados = await requisicaoGM('GET', WEBAPP_URL);
+        if (dados.status !== 'ok') throw new Error('Resposta inválida: ' + JSON.stringify(dados));
+        return dados.vagas || [];
+    }
+
+    async function marcarNegritoNaPlanilha(numLinha) {
+        try {
+            await requisicaoGM('POST', WEBAPP_URL, { action: 'marcarNegrito', linha: numLinha });
+            adicionarLog(`✅ Linha ${numLinha} marcada em negrito na planilha.`);
+        } catch(e) {
+            adicionarLog(`⚠️ Falha ao marcar negrito na linha ${numLinha}: ` + e.message);
+        }
+    }
+
+    // =========================================================
+    //  LÓGICA DE EXECUÇÃO
+    // =========================================================
+
+    async function executarNaPaginaAtual(scriptTexto) {
+        if (temAvisoSemCredito()) return { sucesso: false, semCredito: true, motivo: '🛑 Créditos insuficientes' };
+        let campo;
+        try { await aguardarElemento('textarea', 8000); campo = encontrarTextarea(); }
+        catch(e) { return { sucesso: false, semCredito: false, motivo: 'Timeout: textarea não apareceu' }; }
+        if (!campo) return { sucesso: false, semCredito: false, motivo: 'Textarea não encontrada' };
+        await destacar(campo);
+        await preencherCampo(campo, scriptTexto);
+        await sleep(800);
+        if (temAvisoSemCredito()) return { sucesso: false, semCredito: true, motivo: '🛑 Créditos insuficientes' };
+        const btn = encontrarBotaoEnviar();
+        if (!btn) return { sucesso: false, semCredito: false, motivo: '⚠️ Botão enviar não encontrado' };
+        await destacar(btn);
+        btn.click();
+        return { sucesso: true, semCredito: false, motivo: '✅ Enviado com sucesso' };
+    }
+
+    async function retomarAutomacao() {
+        if (!estado.rodando || estado.pausado) return;
+
+        // Fila esgotada → terminou normalmente
+        if (estado.indice >= estado.fila.length) {
+            adicionarLog(`🏁 Concluído! ${estado.fila.length} vaga(s) processada(s).`);
+            atualizarStatus('Concluído!', 'ok');
+            limparEstado();
+            atualizarBotoes(false);
+            atualizarBarra(0, 0);
+            return;
+        }
+
+        const vagaAtual = estado.fila[estado.indice];
+        atualizarStatus(`Enviando ${estado.indice + 1}/${estado.fila.length}: ${vagaAtual.nome}`, 'ativo');
+        atualizarBotoes(true);
+
+        const scriptTexto = GM_getValue(K_SCRIPT, SCRIPT_PADRAO);
+        adicionarLog(`🔄 [${estado.indice + 1}/${estado.fila.length}] ${vagaAtual.nome}`);
+
+        await sleep(estado.delay);
+        if (!estado.rodando || estado.pausado) return;
+
+        const resultado = await executarNaPaginaAtual(scriptTexto);
+        adicionarLog(`${resultado.motivo} — ${vagaAtual.link}`);
+
+        // Créditos esgotados → marca a vaga ANTERIOR (última que enviou com sucesso)
+        if (resultado.semCredito) {
+            adicionarLog('🛑 CRÉDITOS INSUFICIENTES — parando.');
+            atualizarStatus('🛑 Sem créditos — Parado', 'erro');
+
+            const indiceUltimaSucesso = estado.indice - 1;
+            if (indiceUltimaSucesso >= 0) {
+                const vagaAnterior = estado.fila[indiceUltimaSucesso];
+                adicionarLog(`📌 Marcando negrito na linha ${vagaAnterior.linha}: ${vagaAnterior.nome}`);
+                await marcarNegritoNaPlanilha(vagaAnterior.linha);
+            } else {
+                adicionarLog('ℹ️ Nenhuma vaga enviada antes do bloqueio — nada a marcar.');
+            }
+
+            limparEstado();
+            atualizarBotoes(false);
+            GM_notification({ title: '🛑 Disparo Parado', text: 'Créditos insuficientes.', timeout: 5000 });
+            return;
+        }
+
+        // Avança índice
+        estado.indice++;
+        atualizarBarra(estado.indice, estado.fila.length);
+
+        if (estado.pausado) { atualizarStatus('⏸ Pausado', 'pausado'); salvar(); return; }
+
+        await sleep(estado.delay);
+        salvar();
+
+        // Navega para próxima vaga (se houver)
+        if (estado.indice < estado.fila.length) {
+            const proxima = estado.fila[estado.indice];
+            adicionarLog(`➡ Navegando para [${estado.indice + 1}/${estado.fila.length}]: ${proxima.nome}`);
+            window.location.href = proxima.link;
+        } else {
+            // Acabou normalmente após envio
+            adicionarLog(`🏁 Concluído! ${estado.fila.length} vaga(s) enviada(s).`);
+            atualizarStatus('Concluído!', 'ok');
+            limparEstado();
+            atualizarBotoes(false);
+            atualizarBarra(0, 0);
+        }
+    }
+
+    async function iniciarDisparo() {
+        const scriptEl = document.getElementById('d99-script-texto');
+        const delayEl  = document.getElementById('d99-delay-input');
+        const scriptTexto = (scriptEl?.value || '').trim();
+        if (!scriptTexto) { adicionarLog('❌ Script/proposta vazio.'); return; }
+
+        atualizarStatus('⏳ Buscando vagas da planilha...', 'ativo');
+        atualizarBotoes(true);
+
+        let todasVagas;
+        try {
+            todasVagas = await buscarVagasDaPlanilha();
+        } catch(e) {
+            adicionarLog('❌ Erro ao buscar planilha: ' + e.message);
+            atualizarStatus('Erro ao buscar planilha', 'erro');
+            atualizarBotoes(false);
+            return;
+        }
+
+        if (!todasVagas.length) {
+            adicionarLog('⚠️ Etapa 4 está vazia.');
+            atualizarStatus('Etapa 4 vazia', 'erro');
+            atualizarBotoes(false);
+            return;
+        }
+
+        // Encontra ponto de início: linha após a última em negrito
+        let ultimoNegrito = -1;
+        for (let i = 0; i < todasVagas.length; i++) {
+            if (todasVagas[i].negrito) ultimoNegrito = i;
+        }
+        const inicioIdx = ultimoNegrito === -1 ? 0 : ultimoNegrito + 1;
+
+        const fila = todasVagas.slice(inicioIdx);
+
+        if (!fila.length) {
+            adicionarLog('✅ Todas as vagas já foram processadas (todas em negrito).');
+            atualizarStatus('Nada a enviar', 'ok');
+            atualizarBotoes(false);
+            return;
+        }
+
+        adicionarLog(`📋 ${todasVagas.length} vagas encontradas. Iniciando da linha ${fila[0].linha} (${fila.length} restante(s)).`);
+
+        estado.delay   = parseInt(delayEl?.value || DELAY_PADRAO) || DELAY_PADRAO;
+        estado.fila    = fila;
+        estado.indice  = 0;
+        estado.rodando = true;
+        estado.pausado = false;
+
+        GM_setValue(K_SCRIPT, scriptTexto);
+        salvar();
+        atualizarBarra(0, fila.length);
+
+        // Navega para a primeira vaga
+        adicionarLog(`➡ Navegando para [1/${fila.length}]: ${fila[0].nome}`);
+        window.location.href = fila[0].link;
+    }
+
+    // =========================================================
+    //  UI — LOG, STATUS, BARRA, BOTÕES
+    // =========================================================
+
+    function adicionarLog(msg) {
+        const agora   = new Date().toLocaleTimeString('pt-BR');
+        const entrada = `[${agora}] ${msg}`;
+        estado.logItens.push(entrada);
+        if (estado.logItens.length > 200) estado.logItens.shift();
+        const area = document.getElementById('d99-log-area');
+        if (area) { area.value = estado.logItens.join('\n'); area.scrollTop = area.scrollHeight; }
+    }
+
+    function atualizarStatus(msg, cls = '') {
+        const el = document.getElementById('d99-status');
+        if (!el) return;
+        el.textContent = msg;
+        el.className   = cls;
+    }
+
+    function atualizarBarra(atual, total) {
+        const container = document.getElementById('d99-barra-container');
+        const barra     = document.getElementById('d99-barra');
+        if (!container || !barra) return;
+        if (total > 0) { container.style.display = 'block'; barra.style.width = Math.round((atual / total) * 100) + '%'; }
+        else             container.style.display = 'none';
+    }
+
+    function atualizarBotoes(rodando) {
+        const btnIniciar = document.getElementById('d99-btn-iniciar');
+        const btnPausar  = document.getElementById('d99-btn-pausar');
+        const btnParar   = document.getElementById('d99-btn-parar');
+        if (!btnIniciar) return;
+        btnIniciar.disabled = rodando;
+        btnPausar.disabled  = !rodando;
+        btnParar.disabled   = !rodando;
+    }
+
+    // =========================================================
+    //  CONSTRUÇÃO DO PAINEL
+    // =========================================================
+
+    function escapeHtml(str) {
+        return (str || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
+
+    function construirPainel() {
+        const scriptSalvo = GM_getValue(K_SCRIPT, SCRIPT_PADRAO);
+        const delaySalvo  = GM_getValue(K_DELAY,  DELAY_PADRAO);
+
+        const painel = document.createElement('div');
+        painel.id = 'd99-painel';
+        painel.innerHTML = `
+            <div id="d99-header">
+                <span id="d99-titulo">🚀 Disparo 99Freelas</span>
+                <div>
+                    <button id="d99-btn-min" title="Minimizar">_</button>
+                    <button id="d99-btn-fechar" title="Fechar">✕</button>
+                </div>
+            </div>
+            <div id="d99-corpo">
+
+                <div class="d99-secao">
+                    <span class="d99-label">📝 Script / Proposta</span>
+                    <textarea id="d99-script-texto" class="d99-ta" placeholder="Digite sua proposta...">${escapeHtml(scriptSalvo)}</textarea>
+                    <div class="d99-row">
+                        <button id="d99-btn-salvar" class="d99-btn">💾 Salvar</button>
+                        <button id="d99-btn-restaurar" class="d99-btn">↩ Padrão</button>
+                        <span id="d99-badge-salvo" class="d99-badge ok">✓ Salvo</span>
+                    </div>
+                </div>
+
+                <div class="d99-secao">
+                    <div class="d99-row">
+                        <span class="d99-label">⏱ Delay:</span>
+                        <input type="number" id="d99-delay-input" value="${delaySalvo}" min="1000" max="30000" step="500">
+                        <span class="d99-badge">ms</span>
+                    </div>
+                </div>
+
+                <div class="d99-secao">
+                    <div class="d99-row">
+                        <button id="d99-btn-iniciar" class="d99-btn d99-btn-acao">▶ Iniciar</button>
+                        <button id="d99-btn-pausar"  class="d99-btn" disabled>⏸ Pausar</button>
+                        <button id="d99-btn-parar"   class="d99-btn" disabled>⏹ Parar</button>
+                    </div>
+                    <div id="d99-barra-container"><div id="d99-barra"></div></div>
+                    <div id="d99-status">Pronto — clique em Iniciar para buscar vagas da planilha</div>
+                </div>
+
+                <div class="d99-secao">
+                    <div class="d99-row">
+                        <span class="d99-label">📊 Log</span>
+                        <button id="d99-btn-limpar-log" class="d99-btn" style="margin-left:auto">🗑 Limpar</button>
+                    </div>
+                    <textarea id="d99-log-area" class="d99-ta" readonly placeholder="Log aparecerá aqui..."></textarea>
+                </div>
+
+            </div>`;
+        return painel;
+    }
+
+    function habilitarArrastar(painel, header) {
+        let drag = false, sx, sy, ir, ib;
+        header.addEventListener('mousedown', e => {
+            if (e.target.tagName === 'BUTTON') return;
+            drag = true; sx = e.clientX; sy = e.clientY;
+            const r = painel.getBoundingClientRect();
+            ir = window.innerWidth - r.right; ib = window.innerHeight - r.bottom;
+            document.body.style.userSelect = 'none';
+        });
+        document.addEventListener('mousemove', e => {
+            if (!drag) return;
+            painel.style.right  = Math.max(0, ir - (e.clientX - sx)) + 'px';
+            painel.style.bottom = Math.max(0, ib + (e.clientY - sy)) + 'px';
+        });
+        document.addEventListener('mouseup', () => { drag = false; document.body.style.userSelect = ''; });
+    }
+
+    function vincularEventos(painel, badge) {
+        // Minimizar / fechar / expandir
+        document.getElementById('d99-btn-min').addEventListener('click', () => {
+            document.getElementById('d99-corpo').style.display = 'none';
+            painel.style.display = 'none';
+            badge.style.display = 'block';
+        });
+        document.getElementById('d99-btn-fechar').addEventListener('click', () => { painel.remove(); badge.remove(); });
+        badge.addEventListener('click', () => { painel.style.display = 'block'; badge.style.display = 'none'; document.getElementById('d99-corpo').style.display = 'flex'; });
+
+        // Salvar / restaurar script
+        const scriptEl   = document.getElementById('d99-script-texto');
+        const badgeSalvo = document.getElementById('d99-badge-salvo');
+        document.getElementById('d99-btn-salvar').addEventListener('click', () => {
+            GM_setValue(K_SCRIPT, scriptEl.value);
+            badgeSalvo.textContent = '✓ Salvo!'; badgeSalvo.className = 'd99-badge ok';
+            adicionarLog('💾 Script salvo.');
+            setTimeout(() => { badgeSalvo.textContent = '✓ Salvo'; }, 2000);
+        });
+        scriptEl.addEventListener('input', () => { badgeSalvo.textContent = '● Não salvo'; badgeSalvo.className = 'd99-badge erro'; });
+        document.getElementById('d99-btn-restaurar').addEventListener('click', () => {
+            if (confirm('Restaurar script padrão?')) {
+                scriptEl.value = SCRIPT_PADRAO;
+                GM_setValue(K_SCRIPT, SCRIPT_PADRAO);
+                badgeSalvo.textContent = '✓ Restaurado'; badgeSalvo.className = 'd99-badge ok';
+                adicionarLog('↩ Script restaurado.');
+            }
+        });
+
+        // Iniciar
+        document.getElementById('d99-btn-iniciar').addEventListener('click', () => iniciarDisparo());
+
+        // Pausar / retomar
+        document.getElementById('d99-btn-pausar').addEventListener('click', () => {
+            estado.pausado = !estado.pausado;
+            const btn = document.getElementById('d99-btn-pausar');
+            if (estado.pausado) {
+                btn.textContent = '▶ Retomar';
+                atualizarStatus('⏸ Pausado', 'pausado');
+                adicionarLog('⏸ Pausado.');
+            } else {
+                btn.textContent = '⏸ Pausar';
+                atualizarStatus('Retomando...', 'ativo');
+                adicionarLog('▶ Retomando...');
+                // Navega para a próxima vaga da fila
+                if (estado.indice < estado.fila.length) {
+                    salvar();
+                    window.location.href = estado.fila[estado.indice].link;
+                }
+            }
+        });
+
+        // Parar
+        document.getElementById('d99-btn-parar').addEventListener('click', () => {
+            if (confirm('Parar a automação?')) {
+                limparEstado();
+                atualizarBotoes(false);
+                atualizarStatus('Parado.', '');
+                atualizarBarra(0, 0);
+                adicionarLog('⏹ Parado pelo usuário.');
+            }
+        });
+
+        // Limpar log
+        document.getElementById('d99-btn-limpar-log').addEventListener('click', () => {
+            estado.logItens = [];
+            const area = document.getElementById('d99-log-area');
+            if (area) area.value = '';
+        });
+    }
+
+    // =========================================================
+    //  CSS
+    // =========================================================
+
+    GM_addStyle(`
+        #d99-painel {
+            position: fixed; bottom: 20px; right: 20px;
+            width: 370px; background: #1a1a2e; color: #eee;
+            border: 1px solid #e94560; border-radius: 10px;
+            box-shadow: 0 4px 24px rgba(233,69,96,0.25);
+            z-index: 999999; font-family: 'Segoe UI', Arial, sans-serif;
+            font-size: 13px; user-select: none;
+        }
+        #d99-header {
+            background: linear-gradient(135deg, #16213e, #0f3460);
+            padding: 10px 14px; border-radius: 9px 9px 0 0;
+            display: flex; align-items: center; justify-content: space-between;
+            cursor: grab; border-bottom: 1px solid #e94560;
+        }
+        #d99-header:active { cursor: grabbing; }
+        #d99-titulo { font-weight: bold; font-size: 14px; color: #e94560; }
+        #d99-header button {
+            background: #16213e; border: 1px solid #444; color: #aaa;
+            padding: 2px 7px; border-radius: 4px; cursor: pointer; font-size: 13px;
+            margin-left: 4px; transition: all 0.15s;
+        }
+        #d99-header button:hover { background: #e94560; border-color: #e94560; color: white; }
+        #d99-corpo {
+            padding: 12px 14px; display: flex; flex-direction: column;
+            gap: 10px; max-height: 70vh; overflow-y: auto;
+        }
+        .d99-secao { display: flex; flex-direction: column; gap: 5px; border-bottom: 1px solid #2a2a4a; padding-bottom: 10px; }
+        .d99-secao:last-child { border-bottom: none; padding-bottom: 0; }
+        .d99-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.8px; color: #e94560; font-weight: bold; }
+        .d99-ta {
+            width: 100%; background: #0f0f23; border: 1px solid #333;
+            border-radius: 5px; color: #ddd; font-size: 12px; padding: 7px;
+            resize: vertical; box-sizing: border-box; font-family: 'Consolas', monospace;
+        }
+        .d99-ta:focus { outline: none; border-color: #e94560; background: #0f0f23 !important; color: #ddd !important; }
+        #d99-script-texto { height: 110px; }
+        #d99-log-area     { height: 100px; font-size: 11px; resize: none; }
+        .d99-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+        .d99-btn {
+            background: #16213e; border: 1px solid #444; color: #ccc;
+            padding: 5px 10px; border-radius: 5px; cursor: pointer; font-size: 12px;
+            transition: all 0.15s; white-space: nowrap;
+        }
+        .d99-btn:hover:not(:disabled) { background: #1f2f5e; border-color: #777; color: white; }
+        .d99-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+        .d99-btn-acao { background: #e94560; border-color: #e94560; color: white; font-weight: bold; }
+        .d99-btn-acao:hover:not(:disabled) { background: #c73652; }
+        .d99-badge { font-size: 11px; color: #888; }
+        .d99-badge.ok   { color: #4caf50; }
+        .d99-badge.erro { color: #e94560; }
+        #d99-delay-input {
+            width: 70px; background: #0f0f23; border: 1px solid #333;
+            border-radius: 4px; color: #ddd; font-size: 12px; padding: 4px 7px; text-align: center;
+        }
+        #d99-barra-container { background: #0f0f23; border-radius: 4px; height: 6px; overflow: hidden; display: none; }
+        #d99-barra { height: 100%; background: linear-gradient(90deg, #e94560, #f4845f); width: 0%; transition: width 0.4s ease; border-radius: 4px; }
+        #d99-status { font-size: 11px; color: #888; text-align: center; min-height: 16px; }
+        #d99-status.ativo   { color: #4caf50; }
+        #d99-status.pausado { color: #ffc107; }
+        #d99-status.erro    { color: #e94560; }
+        #d99-badge-mini {
+            position: fixed; bottom: 20px; right: 20px;
+            background: #e94560; color: white; padding: 10px 14px;
+            border-radius: 30px; font-size: 13px; font-weight: bold;
+            cursor: pointer; z-index: 999999;
+            box-shadow: 0 4px 16px rgba(233,69,96,0.4); display: none;
+        }
+        #d99-badge-mini:hover { background: #c73652; }
+    `);
+
+    // =========================================================
+    //  INICIALIZAÇÃO
+    // =========================================================
+
+    function init() {
+        // Só ativa em páginas de vaga
+        if (!estaNaPaginaDeVaga()) {
+            // Fora das páginas de vaga: verifica se tem automação pendente
+            carregar();
+            if (estado.rodando && estado.fila.length > 0 && estado.indice < estado.fila.length) {
+                log99('Automação pendente. Navegando para próxima vaga...');
+                setTimeout(() => { window.location.href = estado.fila[estado.indice].link; }, 1000);
+            }
+            return;
+        }
+
+        // Monta painel
+        const painel = construirPainel();
+        const badge  = document.createElement('div');
+        badge.id = 'd99-badge-mini';
+        badge.textContent = '🚀';
+        document.body.appendChild(painel);
+        document.body.appendChild(badge);
+        habilitarArrastar(painel, document.getElementById('d99-header'));
+        vincularEventos(painel, badge);
+
+        // Carrega estado e retoma se estava rodando
+        carregar();
+        if (estado.logItens.length) {
+            const area = document.getElementById('d99-log-area');
+            if (area) { area.value = estado.logItens.join('\n'); area.scrollTop = area.scrollHeight; }
+        }
+
+        if (estado.rodando && estado.fila.length > 0 && estado.indice < estado.fila.length) {
+            log99(`Retomando na vaga ${estado.indice + 1}/${estado.fila.length}`);
+            retomarAutomacao();
+        } else {
+            atualizarStatus('Pronto — clique em Iniciar para buscar vagas da planilha', '');
+        }
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init);
+    } else {
+        init();
+    }
+
+})();
+
+
+PREENCHER PERFIS
+
+// ==UserScript==
+// @name         🎯 99Freelas — Preenchimento de Perfil
+// @namespace    http://tampermonkey.net/
+// @version      1.0.0
+// @description  Preenche perfil no 99freelas automaticamente com 4 modelos
+// @author       Robô 99Freelas
+// @match        *://www.99freelas.com.br/profile/edit*
+// @grant        GM_addStyle
+// @run-at       document-end
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    // =========================================================
+    //  DADOS DOS 4 PERFIS
+    // =========================================================
+
+    const PERFIS = {
+        1: {
+            nome: 'Felipe',
+            titulo: 'Ghostwriter e Engenharia Social',
+            sobre: `Escrevo para Especialistas que desejam se comunicar com MQLs que pagam bem e pagam rápido [em 24hrs ou menos]
+
+Provavelmente você é um profissional incrível;
+
+Poderia estar entre os melhores na sua especialidade.
+
+Mas sua comunicação não consegue causar impacto e evidenciar o quão bom você é.
+
+E então!?
+
+Poucos enxergam o seu valor.
+
+E então!?
+
+Você recebe menos do que os demais, que nem são tão bons quanto você.
+
+Com certeza você já passou por isso.
+
+Tem um serviço, mentoria ou oferta valiosa e precisa:
+
+- Elaborar e Otimizar sua Proposta;
+- Escrever seus Ads e Conteúdos
+- Apresentar para seus clientes;
+
+Mas ao digitar...
+
+Parece uma porcaria!
+
+Outro profissional escreve a mesma coisa, presta o mesmo serviço...E soa brilhante.
+
+Então você se sente uma fraude.
+
+Você precisar de uma camisa de força que vai aprisionar os seus piores instintos e os maus hábitos na sua comunicação.
+
+Vamos limpar e organizar a ideias.
+
+E se expressar com potência.
+
+Sua comunicação não será mais confusa.
+
+Será atraente e lucrativa.
+
+Você transmitirá ser um especialista muito mais inteligente e competente, a melhor opção do seu mercado. Pago pela sua expertise e não pelo seu tempo
+
+Seja bem-vindo!`,
+            experiencia: `Está é uma carta exclusiva pra Especialistas que desejam cobrar R$5.000 + 10% (ou bem mais) por consultorias que levam só 2h30 para serem entregues.
+
+Sempre te disseram que pra vender seu Conhecimento como Especialista, Mentor ou Infoprodutor você precisa...
+
+- Acumular "experiência" (não passa de um falso perfeccionismo)
+- fechar com clientes que pagam 500,00 (são os piores);
+- trabalhar muito;
+
+Mentiram para você...
+
+Indo direto ao ponto:
+
+Existem 3 tipos de clientes.
+
+01/ os que tem mais TEMPO que DINHEIRO contam moedas pra te pagar e ainda acham que sabem mais que você, sempre com uma "correção"
+
+02/ Grandes Players — eles têm $$$ pra te pagar, só não querem.
+
+03/ os que têm mais $$$ que tempo — eles têm problemas urgentes e caros de manter. Querem fechar negócio o mais rápido possível.
+
+Há uma forma pouco falada nos Bastidores das vendas de mentorias e consultorias que te permite vender o mesmo direcionamento que você já dá, sem vender mais uma "mentoria"
+
+Minha proposta ousada:
+
+Em 2h vamos implementar à 4 mãos a estrutura exata de Aquisição, pra que você feche Projetos e Direcionamentos de 5k-10k + % (ou mais) todos os meses.
+
+Envie "2" na DM e te mostrarei os detalhes finos`,
+            areasInteresse: ['chk154', 'chk125', 'chk33', 'chk42', 'chk41'],
+            // values diretos do <select id="habilidades">
+            habilidadesValues: ['1501', '1237', '1497', '1564', '929']
+        },
+        2: {
+            nome: 'Henrique Rangel',
+            titulo: 'Consultor de Automações',
+            sobre: `Trabalho com Negócios que precisam escalar operações sem aumentar custos [projetos a partir de 3k com ROI em semanas]
+
+Provavelmente você já perdeu oportunidades por processos lentos.
+
+Poderia estar faturando o dobro com a mesma equipe.
+
+Mas hoje, suas operações dependem de trabalho manual repetitivo que consome tempo e gera erros.
+
+E então!?
+
+Seu time fica sobrecarregado com tarefas operacionais.
+
+E então!?
+
+Você cresce devagar enquanto concorrentes escalam rapidamente com menos recursos.
+
+Com certeza você já passou por isso.
+
+Meu trabalho é como uma engenharia invisível que vai eliminar gargalos e multiplicar a capacidade produtiva do seu negócio.
+
+Vou arquitetar fluxos inteligentes que trabalham 24/7 por você.
+
+Sua operação não será mais um limitador de crescimento. Será uma máquina eficiente e lucrativa.
+
+Te espero do outro lado.`,
+            experiencia: `Esta é uma carta exclusiva pra Negócios que desejam investir R$8.000 + mensalidade em automações que eliminam gargalos e multiplicam capacidade em 3-5 dias.
+
+Existem 3 tipos de "automatizadores":
+
+01/ Os que cobram BARATO — Fazem fluxo simples, some quando dá problema.
+
+02/ Software Houses Grandes — cobram 50k+, querem te vender sistema proprietário.
+
+03/ Os que dominam Arquitetura de Processos + Execução Rápida — Mapeiam gargalos reais, implementam automações robustas e deixam tudo documentado.
+
+Minha proposta ousada:
+
+Trabalho com projetos pontuais ou recorrentes aplicando a estrutura exata de Mapeamento + Automação Inteligente, pra que você escale 3x-5x a capacidade operacional sem contratar mais gente.
+
+Envie "AUTO" e te mostrarei como funciona na prática.`,
+            areasInteresse: ['chk17', 'chk21', 'chk57', 'chk56', 'chk36'],
+            habilidadesValues: ['1501', '1265', '7', '1564', '11']
+        },
+        3: {
+            nome: 'Rangel',
+            titulo: 'Dev/Osint/Crypto',
+            sobre: `Trabalho com Empresas que não podem se dar ao luxo de vulnerabilidades [projetos a partir de 5k com análises profundas e soluções robustas]
+
+Provavelmente você já se preocupou com a segurança dos seus sistemas.
+
+Poderia estar com brechas críticas neste momento.
+
+Mas na correria do dia a dia, segurança fica em segundo plano até que algo grave aconteça.
+
+E então!? Dados sensíveis ficam expostos, sistemas vulneráveis.
+
+E então!? Um incidente pode custar sua reputação, seus clientes, processos legais.
+
+Meu trabalho é como uma blindagem inteligente que vai identificar cada ponto fraco e fortalecer a integridade dos seus ativos digitais.
+
+Você terá tranquilidade para crescer sabendo que sua infraestrutura é sólida e seus clientes estão protegidos.
+
+Te espero do outro lado.`,
+            experiencia: `Esta é uma carta exclusiva pra Empresas que desejam investir R$10.000 + retainer em sistemas blindados e arquitetura robusta entregues em 5-7 dias.
+
+Existem 3 tipos de desenvolvedores:
+
+01/ Os que cobram BARATO — Código funciona "mais ou menos", sem testes, sem segurança.
+
+02/ Consultorias Corporativas — cobram 100k+, burocracia infinita, você paga por hora, não por resultado.
+
+03/ Os que dominam Arquitetura Defensiva + Entrega Objetiva — Pensam como atacante, constroem como engenheiro.
+
+Minha proposta ousada:
+
+Trabalho com projetos pontuais ou recorrentes aplicando Análise Ofensiva + Engenharia Defensiva, pra que você tenha sistemas protegidos contra ameaças reais.
+
+Envie "DEV" e te mostrarei como funciona na prática.`,
+            areasInteresse: ['chk17', 'chk21', 'chk57', 'chk56', 'chk36'],
+            habilidadesValues: ['1501', '1159', '7', '1564', '11']
+        },
+        4: {
+            nome: 'Henrique',
+            titulo: 'Growth Hacker e Engenharia de Prompt',
+            sobre: `Trabalho com Negócios que precisam crescer de forma sistêmica e previsível [projetos a partir de 4k com frameworks customizados]
+
+Provavelmente você já tentou várias táticas de crescimento.
+
+Poderia estar crescendo exponencialmente.
+
+Mas hoje, seu crescimento é irregular, imprevisível, dependente de "tentativa e erro".
+
+E então!? Você investe em ações isoladas sem visão sistêmica.
+
+Meu trabalho é como a arquitetura de uma máquina de crescimento que vai transformar esforços dispersos em sistema coordenado de escala.
+
+Você terá frameworks customizados que transformam crescimento em processo replicável.
+
+Te espero do outro lado.`,
+            experiencia: `Esta é uma carta exclusiva pra Negócios que desejam investir R$7.000 + % sobre resultado em crescimento sistêmico e IA aplicada entregues em 3-4 dias.
+
+Existem 3 tipos de profissionais de crescimento:
+
+01/ Os que cobram BARATO — Fazem relatório bonito, somem quando os números não sobem.
+
+02/ Agências Grandes — cobram 30k+, fazem campanha genérica. Você é mais um cliente na fila.
+
+03/ Os que dominam Growth Engineering + IA Aplicada — Constroem sistemas de crescimento personalizados.
+
+Minha proposta ousada:
+
+Trabalho com projetos pontuais ou recorrentes aplicando Growth Engineering + Prompt Engineering Avançado, pra que você escale com método e previsibilidade.
+
+Envie "GROWTH" e te mostrarei como funciona na prática.`,
+            areasInteresse: ['chk154', 'chk125', 'chk33', 'chk42', 'chk41'],
+            habilidadesValues: ['1501', '1497', '1564', '929', '1237']
+        }
+    };
+
+    // =========================================================
+    //  UTILITÁRIOS
+    // =========================================================
+
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+    function log(msg) {
+        console.log('[🎯 Perfil99] ' + msg);
+        const el = document.getElementById('cad99-status');
+        if (el) el.textContent = msg;
+    }
+
+    async function preencherCampo(seletor, valor) {
+        const el = document.querySelector(seletor);
+        if (!el) { log('⚠️ Campo não encontrado: ' + seletor); return false; }
+        el.style.outline = '3px solid #4caf50';
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        await sleep(200);
+        el.focus();
+        el.value = valor;
+        el.dispatchEvent(new Event('input',  { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(150);
+        el.style.outline = '';
+        return true;
+    }
+
+    async function preencherAreasInteresse(idsDesejados) {
+        // 1. Desmarca todos os marcados atualmente
+        const marcados = document.querySelectorAll('#areas-interesse input[type="checkbox"]:checked');
+        marcados.forEach(cb => cb.click());
+        await sleep(400);
+
+        // 2. Para cada ID desejado: abre o accordion pai se fechado, depois marca
+        for (const id of idsDesejados) {
+            const cb = document.getElementById(id);
+            if (!cb) { log('⚠️ Checkbox não encontrado: ' + id); continue; }
+
+            // Abre o accordion (li.item-category pai)
+            const li = cb.closest('li.item-category');
+            if (li) {
+                const itemsDiv = li.querySelector('.items');
+                // Verifica se está fechado (display none ou height 0)
+                if (itemsDiv && (itemsDiv.style.display === 'none' || getComputedStyle(itemsDiv).display === 'none')) {
+                    const titulo = li.querySelector('.item-title');
+                    if (titulo) { titulo.click(); await sleep(350); }
+                }
+            }
+
+            if (!cb.checked) {
+                cb.style.outline = '3px solid #4caf50';
+                await sleep(150);
+                cb.click();
+                await sleep(200);
+                cb.style.outline = '';
+            }
+        }
+        log('✅ Áreas de interesse marcadas');
+    }
+
+    async function preencherHabilidades(values) {
+        // Estratégia robusta: usar jQuery Select2 via val()+trigger se disponível,
+        // senão manipula o <select> nativo diretamente
+        const select = document.getElementById('habilidades');
+        if (!select) { log('⚠️ Select habilidades não encontrado'); return; }
+
+        // 1. Remove todas as seleções atuais
+        Array.from(select.options).forEach(o => { o.selected = false; });
+
+        // 2. Seleciona os values desejados
+        const naoEncontrados = [];
+        values.forEach(val => {
+            const opt = select.querySelector('option[value="' + val + '"]');
+            if (opt) {
+                opt.selected = true;
+            } else {
+                naoEncontrados.push(val);
+            }
+        });
+
+        if (naoEncontrados.length) {
+            log('⚠️ Values não encontrados no select: ' + naoEncontrados.join(', '));
+        }
+
+        // 3. Dispara change para o Select2 reconhecer
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(200);
+
+        // 4. Se jQuery + Select2 disponível, sincroniza via API
+        if (window.jQuery && jQuery('#habilidades').data('select2')) {
+            try {
+                jQuery('#habilidades').val(values).trigger('change');
+                await sleep(300);
+            } catch(e) { /* silencioso */ }
+        }
+
+        log('✅ Habilidades preenchidas (' + values.length + ')');
+    }
+
+    // =========================================================
+    //  FUNÇÃO PRINCIPAL
+    // =========================================================
+
+    async function aplicarPerfil(numPerfil) {
+        const perfil = PERFIS[numPerfil];
+        if (!perfil) { log('❌ Perfil inválido: ' + numPerfil); return; }
+
+        const btnAplicar = document.getElementById('cad99-btn-aplicar');
+        if (btnAplicar) { btnAplicar.disabled = true; btnAplicar.textContent = '⏳ Preenchendo...'; }
+
+        log('Iniciando perfil ' + numPerfil + '...');
+
+        // Nome
+        await preencherCampo('#nome', perfil.nome);
+        log('Nome preenchido');
+
+        // Nickname — só preenche se editável (campo não bloqueado)
+        const nickEl = document.getElementById('nickname');
+        if (nickEl && !nickEl.disabled && !nickEl.readOnly) {
+            // Não alteramos nickname pois já foi definido na conta
+            log('ℹ️ Nickname mantido (só pode ser alterado 1x)');
+        }
+
+        // Título profissional
+        await preencherCampo('#titulo-profissional', perfil.titulo);
+        log('Título preenchido');
+
+        // Sobre você
+        await preencherCampo('#descricao', perfil.sobre);
+        log('Sobre preenchido');
+
+        // Experiência
+        await preencherCampo('#resumo-experiencia-profissional', perfil.experiencia);
+        log('Experiência preenchida');
+
+        // Áreas de interesse
+        await preencherAreasInteresse(perfil.areasInteresse);
+
+        // Habilidades
+        await preencherHabilidades(perfil.habilidadesValues);
+
+        log('✅ Perfil ' + numPerfil + ' preenchido! Revise e clique em Salvar.');
+
+        // Destaca botão salvar
+        const btnSalvar = document.getElementById('btnSalvar');
+        if (btnSalvar) {
+            btnSalvar.style.outline = '4px solid #4caf50';
+            btnSalvar.style.boxShadow = '0 0 16px #4caf50';
+            btnSalvar.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+
+        if (btnAplicar) { btnAplicar.disabled = false; btnAplicar.textContent = '✅ Aplicar Perfil'; }
+    }
+
+    // =========================================================
+    //  PAINEL UI
+    // =========================================================
+
+    function construirPainel() {
+        const painel = document.createElement('div');
+        painel.id = 'cad99-painel';
+        painel.innerHTML = `
+            <div id="cad99-header">
+                <span>🎯 Perfis 99Freelas</span>
+                <button id="cad99-min" title="Minimizar">_</button>
+            </div>
+            <div id="cad99-corpo">
+                <div class="cad99-linha">
+                    <select id="cad99-select">
+                        <option value="">— Selecione o perfil —</option>
+                        <option value="1">Perfil 1 — Ghostwriter</option>
+                        <option value="2">Perfil 2 — Automações</option>
+                        <option value="3">Perfil 3 — Dev/Osint/Crypto</option>
+                        <option value="4">Perfil 4 — Growth Hacker</option>
+                    </select>
+                </div>
+                <div id="cad99-preview" style="display:none">
+                    <div id="cad99-preview-texto"></div>
+                </div>
+                <div class="cad99-linha">
+                    <button id="cad99-btn-aplicar" class="cad99-btn-acao" disabled>✅ Aplicar Perfil</button>
+                    <button id="cad99-btn-salvar" class="cad99-btn">💾 Salvar Página</button>
+                </div>
+                <div id="cad99-status">Selecione um perfil acima.</div>
+            </div>`;
+        return painel;
+    }
+
+    GM_addStyle(`
+        #cad99-painel {
+            position: fixed; bottom: 20px; right: 20px;
+            width: 270px; background: #1a1a2e; color: #eee;
+            border: 1px solid #4caf50; border-radius: 10px;
+            box-shadow: 0 4px 24px rgba(76,175,80,0.3);
+            z-index: 999999; font-family: 'Segoe UI', Arial, sans-serif;
+            font-size: 13px; user-select: none;
+        }
+        #cad99-header {
+            background: linear-gradient(135deg, #1b5e20, #2e7d32);
+            padding: 10px 14px; border-radius: 9px 9px 0 0;
+            display: flex; align-items: center; justify-content: space-between;
+            border-bottom: 1px solid #4caf50; font-weight: bold; color: #a5d6a7;
+        }
+        #cad99-min {
+            background: #1b5e20; border: 1px solid #4caf50; color: #aaa;
+            padding: 2px 7px; border-radius: 4px; cursor: pointer; font-size: 13px;
+        }
+        #cad99-corpo { padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+        .cad99-linha { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+        #cad99-select {
+            width: 100%; background: #0f0f23; border: 1px solid #333;
+            border-radius: 5px; color: #ddd; font-size: 12px; padding: 6px;
+        }
+        #cad99-preview-texto {
+            background: #0f0f23; border: 1px solid #2a2a4a; border-radius: 5px;
+            padding: 8px; font-size: 11px; color: #aaa; max-height: 80px;
+            overflow-y: auto; line-height: 1.4;
+        }
+        .cad99-btn {
+            background: #16213e; border: 1px solid #444; color: #ccc;
+            padding: 6px 10px; border-radius: 5px; cursor: pointer; font-size: 12px;
+            transition: all 0.15s; white-space: nowrap; flex: 1;
+        }
+        .cad99-btn:hover { background: #1f3e1f; border-color: #4caf50; color: white; }
+        .cad99-btn-acao {
+            background: #2e7d32; border: 1px solid #4caf50; color: white;
+            font-weight: bold; padding: 6px 10px; border-radius: 5px;
+            cursor: pointer; font-size: 12px; transition: all 0.15s; flex: 1;
+        }
+        .cad99-btn-acao:hover:not(:disabled) { background: #1b5e20; }
+        .cad99-btn-acao:disabled { opacity: 0.5; cursor: not-allowed; }
+        #cad99-status { font-size: 11px; color: #aaa; word-break: break-word; min-height: 14px; }
+    `);
+
+    function init() {
+        if (!window.location.pathname.includes('/profile/edit')) return;
+
+        const painel = construirPainel();
+        document.body.appendChild(painel);
+
+        const sel        = document.getElementById('cad99-select');
+        const btnAplicar = document.getElementById('cad99-btn-aplicar');
+        const preview    = document.getElementById('cad99-preview');
+        const previewTxt = document.getElementById('cad99-preview-texto');
+
+        sel.addEventListener('change', () => {
+            const v = sel.value;
+            if (!v) { preview.style.display = 'none'; btnAplicar.disabled = true; return; }
+            const p = PERFIS[v];
+            previewTxt.innerHTML = '<b>Nome:</b> ' + p.nome + '<br><b>Título:</b> ' + p.titulo;
+            preview.style.display = 'block';
+            btnAplicar.disabled = false;
+        });
+
+        btnAplicar.addEventListener('click', async () => {
+            const v = sel.value;
+            if (!v) return;
+            await aplicarPerfil(parseInt(v));
+        });
+
+        document.getElementById('cad99-btn-salvar').addEventListener('click', () => {
+            const btn = document.getElementById('btnSalvar');
+            if (btn) btn.click();
+            else alert('Botão Salvar não encontrado na página.');
+        });
+
+        let minimizado = false;
+        document.getElementById('cad99-min').addEventListener('click', () => {
+            minimizado = !minimizado;
+            document.getElementById('cad99-corpo').style.display = minimizado ? 'none' : 'flex';
+            document.getElementById('cad99-min').textContent = minimizado ? '+' : '_';
+        });
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init);
+    } else {
+        init();
+    }
+
+})();
+
+
+
+ENVIO DE POST NO DM
+
+// ==UserScript==
+// @name         Robô Directs Insta V4.0 (Pause + Auto Enviar)
+// @namespace    http://tampermonkey.net/
+// @version      4.0
+// @description  Lotes, Agendamento, Pausa e Clique em Enviar Separadamente.
+// @author       Você
+// @match        https://www.instagram.com/*
+// @grant        none
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    // --- PERMISSÕES ---
+    if (Notification.permission !== "granted") {
+        Notification.requestPermission();
+    }
+
+    // --- VARIÁVEIS GLOBAIS ---
+    let listaGlobalUsers = [];
+    let indiceAtual = 0;
+    let tamanhoLote = 50;
+    let intervaloMinutos = 60;
+    let processando = false;
+    let pausado = false; // Controle de pausa
+
+    // --- PAINEL VISUAL ---
+    const div = document.createElement('div');
+    div.style.position = 'fixed';
+    div.style.top = '50px';
+    div.style.right = '10px';
+    div.style.backgroundColor = 'white';
+    div.style.border = '2px solid #0095f6';
+    div.style.padding = '15px';
+    div.style.zIndex = '9999';
+    div.style.boxShadow = '0 0 15px rgba(0,0,0,0.2)';
+    div.style.borderRadius = '12px';
+    div.style.width = '260px';
+    div.style.fontFamily = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+    div.style.fontSize = '12px';
+    div.style.color = 'black';
+
+    // Estilos
+    const inputStyle = 'width:100%; background-color:#fff; color:#000; border:1px solid #ccc; padding:5px; border-radius:4px; box-sizing:border-box;';
+    const labelStyle = 'display:block; margin-bottom:3px; font-weight:600; color:#000;';
+    const btnStyle = 'flex:1; padding:10px; color:white; border:none; border-radius:4px; font-weight:bold; cursor:pointer;';
+
+    div.innerHTML = `
+        <h4 style="margin:0 0 10px 0; font-size:14px; font-weight:bold; color:#000;">🤖 Disparador V4 (Pause + Enviar)</h4>
+
+        <label style="${labelStyle}">Lista de @users:</label>
+        <textarea id="listaUsers" placeholder="Cole os users aqui..." style="${inputStyle} height:80px; font-size:11px; margin-bottom:10px;"></textarea>
+
+        <div style="display:flex; gap:10px; margin-bottom:10px;">
+            <div style="flex:1;">
+                <label style="${labelStyle}">Lote (Qtd):</label>
+                <input type="number" id="tamanhoLote" value="50" style="${inputStyle}">
+            </div>
+            <div style="flex:1;">
+                <label style="${labelStyle}">Pausa (Min):</label>
+                <input type="number" id="tempoEntreLotes" value="60" style="${inputStyle}">
+            </div>
+        </div>
+
+        <label style="${labelStyle}">Delay entre users (segundos):</label>
+        <div style="display:flex; gap:10px; margin-bottom:15px;">
+            <input type="number" id="delayMin" value="5" placeholder="Min" style="${inputStyle}">
+            <input type="number" id="delayMax" value="15" placeholder="Max" style="${inputStyle}">
+        </div>
+
+        <div id="statusLog" style="background:#f9f9f9; padding:8px; border-radius:5px; margin-bottom:10px; height:90px; overflow-y:auto; border:1px solid #ddd; color:#000; font-size:11px;">
+            Status: Pronto.
+        </div>
+
+        <div style="display:flex; gap:5px;">
+            <button id="btnProcessar" style="${btnStyle} background:#0095f6;">▶ INICIAR</button>
+            <button id="btnPausar" style="${btnStyle} background:#f5a623; display:none;">⏸ PAUSAR</button>
+        </div>
+
+        <div style="margin-top:8px; text-align:center;">
+            <a href="https://www.instagram.com/direct/inbox/" target="_blank" style="color:#0095f6; text-decoration:none; font-weight:bold;">🔗 Abrir Minhas DMs</a>
+        </div>
+    `;
+
+    document.body.appendChild(div);
+
+    // --- FUNÇÕES AUXILIARES ---
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+    function log(msg, error = false) {
+        const logArea = document.getElementById('statusLog');
+        const time = new Date().toLocaleTimeString();
+        const color = error ? 'red' : 'black';
+        logArea.innerHTML = `<div style="color:${color}; border-bottom:1px solid #e0e0e0; padding-bottom:2px; margin-bottom:2px;">[${time}] ${msg}</div>` + logArea.innerHTML;
+    }
+
+    function notificarNavegador(titulo, corpo) {
+        if (Notification.permission === "granted") {
+            new Notification(titulo, { body: corpo, icon: 'https://static.xx.fbcdn.net/rsrc.php/v3/y7/r/58-1-58.png' });
+        }
+    }
+
+    function getHumanDelay() {
+        const minVal = parseInt(document.getElementById('delayMin').value);
+        const maxVal = parseInt(document.getElementById('delayMax').value);
+        return Math.floor(Math.random() * ((maxVal - minVal + 1) * 1000) + (minVal * 1000));
+    }
+
+    // Checagem de Pausa
+    async function verificarPausa() {
+        if (!pausado) return;
+        log("⏸ Sistema PAUSADO pelo usuário.");
+        const btn = document.getElementById('btnPausar');
+        btn.innerText = "▶ RETOMAR";
+        btn.style.background = "#3897f0"; // Azul claro
+
+        while (pausado) {
+            await sleep(1000);
+        }
+
+        log("▶ Sistema RETOMADO.");
+        btn.innerText = "⏸ PAUSAR";
+        btn.style.background = "#f5a623"; // Laranja
+    }
+
+    function simularClique(elemento) {
+        if (!elemento) return;
+        ['mousedown', 'mouseup', 'click'].forEach(t => {
+            elemento.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
+        });
+    }
+
+    // --- FUNÇÃO PARA CLICAR EM ENVIAR / SEPARADAMENTE ---
+    async function finalizarLoteComEnvio() {
+        log("🏁 Lote preenchido. Procurando botão 'Enviar'...");
+        await sleep(2000);
+
+        // Procura botões dentro do modal (Dialog)
+        const botoes = document.querySelectorAll('div[role="dialog"] div[role="button"], div[role="dialog"] button');
+        let clicou = false;
+
+        for (const btn of botoes) {
+            const texto = btn.innerText.toLowerCase();
+            // Verifica se o texto é "Enviar separadamente", "Bate-papo", "Chat" ou "Enviar"
+            if (texto.includes("enviar separadamente") || texto.includes("bate-papo") || texto.includes("chat") || texto === "enviar") {
+                log(`🖱 Clicando em: "${btn.innerText}"`);
+                simularClique(btn);
+                clicou = true;
+                break;
+            }
+        }
+
+        if (!clicou) {
+            log("⚠️ Botão 'Enviar' não encontrado automaticamente. Verifique se o lote foi enviado.", true);
+        } else {
+            log("✅ Clique de envio efetuado!");
+        }
+    }
+
+    // --- FUNÇÃO PARA TENTAR REABRIR A JANELA DE MSG ---
+    async function reabrirModal() {
+        log("🔄 Tentando reabrir janela de Nova Mensagem...");
+        // Tenta achar o ícone de lápis (SVG comum no Insta para nova msg)
+        // Geralmente é um svg com aria-label="Nova mensagem" ou dentro de um link
+        const svgs = document.querySelectorAll('svg[aria-label="Nova mensagem"], svg[aria-label="New message"]');
+        if (svgs.length > 0) {
+            let icone = svgs[0].closest('div[role="button"]') || svgs[0].closest('a');
+            if (icone) {
+                simularClique(icone);
+                log("✅ Janela reaberta com sucesso.");
+                await sleep(3000); // Espera abrir
+                return true;
+            }
+        }
+        log("⚠️ Não achei o botão de Nova Mensagem. Por favor, abra manualmente.", true);
+        return false;
+    }
+
+    // --- PROCESSAMENTO DO LOTE ---
+    async function processarLote() {
+        // Verifica pausa antes de começar
+        await verificarPausa();
+
+        // 1. Verifica se campo de busca existe
+        let campoBusca = document.querySelector('input[name="queryBox"]');
+
+        // Se não existir, tenta abrir a janela
+        if (!campoBusca) {
+            await reabrirModal();
+            campoBusca = document.querySelector('input[name="queryBox"]');
+        }
+
+        if (!campoBusca) {
+            log("❌ ERRO: Campo de busca não acessível.", true);
+            alert("Não consegui abrir a janela de busca. Abra manualmente e clique em Retomar.");
+            pausado = true; // Pausa para usuário corrigir
+            await verificarPausa();
+            // Tenta de novo recursivamente após pausa
+            return processarLote();
+        }
+
+        let fimLote = indiceAtual + tamanhoLote;
+        if (fimLote > listaGlobalUsers.length) fimLote = listaGlobalUsers.length;
+
+        log(`🚀 Processando Lote: ${indiceAtual + 1} até ${fimLote}`);
+
+        // LOOP DO LOTE
+        for (let i = indiceAtual; i < fimLote; i++) {
+            await verificarPausa(); // Checa pausa a cada usuário
+
+            const user = listaGlobalUsers[i];
+
+            // Digita
+            let lastValue = campoBusca.value;
+            campoBusca.value = user;
+            let tracker = campoBusca._valueTracker;
+            if (tracker) tracker.setValue(lastValue);
+            campoBusca.dispatchEvent(new Event('input', { bubbles: true }));
+
+            // Espera busca (3s fixo)
+            await sleep(3000);
+
+            // Clica no user
+            let alvo = null;
+            let checkboxes = document.querySelectorAll('input[type="checkbox"], input[type="radio"]');
+
+            // Prioridade: Checkbox > Botão Genérico
+            if (checkboxes.length > 0) alvo = checkboxes[0];
+            else {
+                let botoes = document.querySelectorAll('div[role="dialog"] div[role="button"]');
+                if (botoes.length > 0) alvo = botoes[0];
+            }
+
+            if (alvo) {
+                simularClique(alvo);
+                log(`➕ Adicionado: ${user}`);
+            } else {
+                log(`⚠️ ${user} não encontrado.`, true);
+            }
+
+            // Limpa campo
+            await sleep(1000);
+            campoBusca.value = "";
+            campoBusca.dispatchEvent(new Event('input', { bubbles: true }));
+            campoBusca.focus();
+
+            // Delay Humano
+            let t = getHumanDelay();
+            await sleep(t);
+        }
+
+        // FIM DO LOTE - CLICAR EM ENVIAR
+        await finalizarLoteComEnvio();
+
+        indiceAtual = fimLote;
+        const ultimoUser = listaGlobalUsers[indiceAtual - 1];
+
+        if (indiceAtual >= listaGlobalUsers.length) {
+            log("🎉 FINALIZADO! Todos os lotes enviados.");
+            notificarNavegador("Robô Insta", "Processo Concluído!");
+            resetarBotoes();
+        } else {
+            log(`⏸ Lote enviado. Aguardando ${intervaloMinutos} min.`);
+            notificarNavegador("Lote Concluído", `Próximo lote em ${intervaloMinutos} minutos.`);
+            iniciarContagemRegressiva(intervaloMinutos);
+        }
+    }
+
+    function iniciarContagemRegressiva(minutos) {
+        let segundosRestantes = minutos * 60;
+        const btn = document.getElementById('btnProcessar');
+        const btnPause = document.getElementById('btnPausar');
+
+        // Bloqueia botão de pausa durante a espera longa (opcional, ou permite pausar a contagem)
+        // Aqui vou permitir pausar a contagem
+
+        const timerInterval = setInterval(async () => {
+            if (pausado) {
+                btn.innerText = "EM PAUSA";
+                return; // Não decrementa tempo se pausado
+            }
+
+            segundosRestantes--;
+            let m = Math.floor(segundosRestantes / 60);
+            let s = segundosRestantes % 60;
+
+            btn.innerText = `Aguardando: ${m}m ${s}s`;
+            btn.style.background = "#8e8e8e";
+            btn.disabled = true;
+
+            if (segundosRestantes <= 0) {
+                clearInterval(timerInterval);
+                btn.disabled = false;
+                btn.style.background = "#0095f6";
+                btn.innerText = "▶ PROCESSANDO...";
+                processarLote();
+            }
+        }, 1000);
+    }
+
+    function resetarBotoes() {
+        processando = false;
+        pausado = false;
+        document.getElementById('btnProcessar').innerText = "▶ INICIAR";
+        document.getElementById('btnProcessar').style.background = "#0095f6";
+        document.getElementById('btnProcessar').disabled = false;
+        document.getElementById('btnPausar').style.display = "none";
+    }
+
+    // --- EVENTOS DOS BOTÕES ---
+    document.getElementById('btnProcessar').addEventListener('click', async () => {
+        if (processando) return;
+
+        const inputTexto = document.getElementById('listaUsers').value;
+        listaGlobalUsers = inputTexto.split('\n').filter(u => u.trim() !== '');
+
+        if (listaGlobalUsers.length === 0) {
+            alert("Cole a lista primeiro!");
+            return;
+        }
+
+        // Configs
+        tamanhoLote = parseInt(document.getElementById('tamanhoLote').value) || 50;
+        intervaloMinutos = parseInt(document.getElementById('tempoEntreLotes').value) || 60;
+
+        indiceAtual = 0;
+        processando = true;
+        pausado = false;
+
+        // Ativa botão de pausa
+        const btnPause = document.getElementById('btnPausar');
+        btnPause.style.display = "block";
+        btnPause.innerText = "⏸ PAUSAR";
+        btnPause.style.background = "#f5a623";
+
+        log("▶ Iniciando disparos...");
+        processarLote();
+    });
+
+    document.getElementById('btnPausar').addEventListener('click', () => {
+        pausado = !pausado;
+        const btn = document.getElementById('btnPausar');
+        if (pausado) {
+            btn.innerText = "▶ RETOMAR";
+            btn.style.background = "#3897f0";
+            log("⏸ Comando de pausa recebido...");
+        } else {
+            btn.innerText = "⏸ PAUSAR";
+            btn.style.background = "#f5a623";
+        }
+    });
+
+})();
+
+
+
+MENÇÃO EM MASSA 
+
+// ==UserScript==
+// @name         Robô Marcação Insta V1.0 (Tag People + Lotes + Agendamento)
+// @namespace    http://tampermonkey.net/
+// @version      1.0
+// @description  Marca pessoas em posts do Instagram automaticamente. Lotes, agendamento, pausa e cliques aleatórios na imagem.
+// @author       Você
+// @match        https://www.instagram.com/*
+// @grant        none
+// ==/UserScript==
+
+(function () {
+    'use strict';
+
+    // --- PERMISSÕES DE NOTIFICAÇÃO ---
+    if (Notification.permission !== "granted") Notification.requestPermission();
+
+    // --- ESTADO GLOBAL ---
+    let listaURLs = [];
+    let listaUsers = [];
+    let indiceURL = 0;
+    let indiceUser = 0;
+    let tamanhoPorPost = 10;
+    let processando = false;
+    let pausado = false;
+    let timerAgendamentoInterval = null;
+
+    // ============================================================
+    // INTERFACE VISUAL
+    // ============================================================
+
+    const painel = document.createElement('div');
+    painel.id = 'robo-marcacao-painel';
+
+    Object.assign(painel.style, {
+        position: 'fixed',
+        top: '50px',
+        right: '10px',
+        backgroundColor: 'white',
+        border: '2px solid #0095f6',
+        padding: '0',
+        zIndex: '99999',
+        boxShadow: '0 4px 20px rgba(0,0,0,0.25)',
+        borderRadius: '12px',
+        width: '270px',
+        fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif',
+        fontSize: '12px',
+        color: '#000',
+        resize: 'both',
+        overflow: 'hidden',
+        minWidth: '220px',
+        minHeight: '80px',
+    });
+
+    const inputStyle = 'width:100%; background-color:#fff; color:#000; border:1px solid #ccc; padding:5px; border-radius:4px; box-sizing:border-box;';
+    const labelStyle = 'display:block; margin-bottom:3px; font-weight:600; color:#000;';
+    const btnStyle = 'flex:1; padding:9px; color:white; border:none; border-radius:4px; font-weight:bold; cursor:pointer; font-size:11px;';
+
+    painel.innerHTML = `
+        <!-- HEADER FIXO (arraste + minimizar) -->
+        <div id="robo-header" style="background:#0095f6; color:white; padding:8px 12px; border-radius:10px 10px 0 0; display:flex; align-items:center; justify-content:space-between; cursor:grab; user-select:none;">
+            <span style="font-weight:bold; font-size:13px;">🤖 Marcação V1.0</span>
+            <div style="display:flex; gap:6px; align-items:center;">
+                <span id="btnReduzir" title="Diminuir" style="cursor:pointer; font-size:14px; padding:0 4px;">−</span>
+                <span id="btnAumentar" title="Aumentar" style="cursor:pointer; font-size:14px; padding:0 4px;">+</span>
+                <span id="btnMinimizar" title="Minimizar" style="cursor:pointer; font-size:16px; padding:0 4px; line-height:1;">▲</span>
+            </div>
+        </div>
+
+        <!-- CORPO SCROLLÁVEL -->
+        <div id="robo-corpo" style="max-height:520px; overflow-y:auto; padding:12px;">
+
+            <!-- SEÇÃO: URLs -->
+            <details open>
+                <summary style="font-weight:bold; color:#0095f6; cursor:pointer; margin-bottom:8px; font-size:12px;">📋 Posts (URLs)</summary>
+                <label style="${labelStyle}">URLs dos Posts:</label>
+                <textarea id="listaURLs" placeholder="https://www.instagram.com/p/ABC123/&#10;https://www.instagram.com/p/DEF456/" style="${inputStyle} height:70px; font-size:10px; margin-bottom:10px;"></textarea>
+            </details>
+
+            <!-- SEÇÃO: USERNAMES -->
+            <details open>
+                <summary style="font-weight:bold; color:#0095f6; cursor:pointer; margin-bottom:8px; font-size:12px;">👥 Usernames</summary>
+                <label style="${labelStyle}">Lista de @users:</label>
+                <textarea id="listaUsers" placeholder="@usuario1&#10;@usuario2&#10;@usuario3" style="${inputStyle} height:80px; font-size:10px; margin-bottom:10px;"></textarea>
+            </details>
+
+            <!-- SEÇÃO: CONFIGURAÇÕES -->
+            <details open>
+                <summary style="font-weight:bold; color:#0095f6; cursor:pointer; margin-bottom:8px; font-size:12px;">⚙️ Configurações</summary>
+
+                <div style="display:flex; gap:8px; margin-bottom:10px;">
+                    <div style="flex:1;">
+                        <label style="${labelStyle}">Tags/Post (1–25):</label>
+                        <input type="number" id="tamanhoPorPost" value="10" min="1" max="25" style="${inputStyle}">
+                    </div>
+                    <div style="flex:1;">
+                        <label style="${labelStyle}">Pausa (min):</label>
+                        <input type="number" id="pausaEntreURLs" value="5" min="1" style="${inputStyle}">
+                    </div>
+                </div>
+
+                <label style="${labelStyle}">Delay entre tags (segundos):</label>
+                <div style="display:flex; gap:8px; margin-bottom:10px;">
+                    <input type="number" id="delayMin" value="4" placeholder="Min" style="${inputStyle}">
+                    <input type="number" id="delayMax" value="10" placeholder="Max" style="${inputStyle}">
+                </div>
+            </details>
+
+            <!-- SEÇÃO: AGENDAMENTO -->
+            <details>
+                <summary style="font-weight:bold; color:#0055aa; cursor:pointer; margin-bottom:8px; font-size:12px;">📅 Agendamento (Brasília)</summary>
+                <div style="background:#f0f8ff; border:1px solid #b3d7ff; border-radius:6px; padding:8px; margin-bottom:10px;">
+                    <div style="display:flex; gap:6px; align-items:center; margin-bottom:6px;">
+                        <input type="checkbox" id="ativarAgendamento" style="width:16px; height:16px; cursor:pointer;">
+                        <span style="color:#000; font-size:11px;">Ativar agendamento</span>
+                    </div>
+                    <div id="camposAgendamento" style="display:none;">
+                        <div style="display:flex; gap:6px; margin-bottom:4px;">
+                            <div style="flex:1;">
+                                <label style="${labelStyle} font-size:10px;">Data:</label>
+                                <input type="date" id="dataAgendada" style="${inputStyle} font-size:11px;">
+                            </div>
+                            <div style="flex:1;">
+                                <label style="${labelStyle} font-size:10px;">Hora:</label>
+                                <input type="time" id="horaAgendada" style="${inputStyle} font-size:11px;">
+                            </div>
+                        </div>
+                        <div id="statusAgendamento" style="font-size:10px; color:#0055aa; min-height:14px; text-align:center;"></div>
+                    </div>
+                </div>
+            </details>
+
+            <!-- LOG -->
+            <div id="statusLog" style="background:#f9f9f9; padding:8px; border-radius:5px; margin-bottom:10px; height:80px; overflow-y:auto; border:1px solid #ddd; color:#000; font-size:10px; line-height:1.4;">
+                Status: Pronto.
+            </div>
+
+            <!-- PROGRESSO -->
+            <div id="progressoInfo" style="font-size:10px; color:#555; margin-bottom:8px; text-align:center;">
+                Posts: — | Users: —
+            </div>
+
+            <!-- BOTÕES -->
+            <div style="display:flex; gap:5px; margin-bottom:6px;">
+                <button id="btnIniciar" style="${btnStyle} background:#0095f6;">▶ INICIAR</button>
+                <button id="btnPausar" style="${btnStyle} background:#f5a623; display:none;">⏸ PAUSAR</button>
+            </div>
+            <div style="display:flex; gap:5px;">
+                <button id="btnReset" style="${btnStyle} background:#ed4956; flex:0.5;">🔄 Reset</button>
+                <a href="https://www.instagram.com/" target="_blank" style="${btnStyle} background:#833ab4; text-decoration:none; color:white; text-align:center; display:flex; align-items:center; justify-content:center;">🔗 Abrir Insta</a>
+            </div>
+
+        </div><!-- fim robo-corpo -->
+    `;
+
+    document.body.appendChild(painel);
+
+    // ============================================================
+    // DRAG (arrastar painel)
+    // ============================================================
+    const header = document.getElementById('robo-header');
+    let isDragging = false, dragX = 0, dragY = 0;
+
+    header.addEventListener('mousedown', (e) => {
+        if (e.target.id === 'btnMinimizar' || e.target.id === 'btnReduzir' || e.target.id === 'btnAumentar') return;
+        isDragging = true;
+        dragX = e.clientX - painel.getBoundingClientRect().left;
+        dragY = e.clientY - painel.getBoundingClientRect().top;
+        header.style.cursor = 'grabbing';
+    });
+    document.addEventListener('mousemove', (e) => {
+        if (!isDragging) return;
+        painel.style.left = (e.clientX - dragX) + 'px';
+        painel.style.top = (e.clientY - dragY) + 'px';
+        painel.style.right = 'auto';
+    });
+    document.addEventListener('mouseup', () => { isDragging = false; header.style.cursor = 'grab'; });
+
+    // ============================================================
+    // MINIMIZAR / TAMANHO
+    // ============================================================
+    let minimizado = false;
+    document.getElementById('btnMinimizar').addEventListener('click', () => {
+        const corpo = document.getElementById('robo-corpo');
+        minimizado = !minimizado;
+        corpo.style.display = minimizado ? 'none' : 'block';
+        document.getElementById('btnMinimizar').innerText = minimizado ? '▼' : '▲';
+    });
+
+    document.getElementById('btnReduzir').addEventListener('click', () => {
+        const w = parseInt(painel.style.width || '270');
+        painel.style.width = Math.max(200, w - 20) + 'px';
+    });
+    document.getElementById('btnAumentar').addEventListener('click', () => {
+        const w = parseInt(painel.style.width || '270');
+        painel.style.width = Math.min(500, w + 20) + 'px';
+    });
+
+    // ============================================================
+    // AGENDAMENTO — exibe campos
+    // ============================================================
+    document.getElementById('ativarAgendamento').addEventListener('change', function () {
+        document.getElementById('camposAgendamento').style.display = this.checked ? 'block' : 'none';
+        if (this.checked) {
+            const agora = new Date(new Date().toLocaleString("en-US", { timeZone: "America/Sao_Paulo" }));
+            document.getElementById('dataAgendada').value = agora.toISOString().split('T')[0];
+            document.getElementById('horaAgendada').value = `${String(agora.getHours()).padStart(2,'0')}:${String(agora.getMinutes()).padStart(2,'0')}`;
+        }
+    });
+
+    function msAteAgendamento() {
+        const data = document.getElementById('dataAgendada').value;
+        const hora = document.getElementById('horaAgendada').value;
+        if (!data || !hora) return null;
+        const [ano, mes, dia] = data.split('-').map(Number);
+        const [hh, mi] = hora.split(':').map(Number);
+        return Date.UTC(ano, mes - 1, dia, hh + 3, mi, 0) - Date.now();
+    }
+
+    function iniciarContagemAgendamento(ms) {
+        const statusEl = document.getElementById('statusAgendamento');
+        const btnIniciar = document.getElementById('btnIniciar');
+        btnIniciar.innerText = "⏳ AGUARDANDO...";
+        btnIniciar.style.background = "#8e8e8e";
+        btnIniciar.disabled = true;
+        let msRestantes = ms;
+        timerAgendamentoInterval = setInterval(() => {
+            msRestantes -= 1000;
+            if (msRestantes <= 0) {
+                clearInterval(timerAgendamentoInterval);
+                statusEl.textContent = "🚀 Iniciando!";
+                btnIniciar.disabled = false;
+                btnIniciar.style.background = "#0095f6";
+                btnIniciar.innerText = "▶ PROCESSANDO...";
+                log("🕐 Agendamento atingido! Iniciando...");
+                notificar("Robô Marcação", "Agendamento iniciado!");
+                executarFluxo();
+                return;
+            }
+            const t = Math.floor(msRestantes / 1000);
+            const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
+            statusEl.textContent = `⏳ ${String(h).padStart(2,'0')}h ${String(m).padStart(2,'0')}m ${String(s).padStart(2,'0')}s`;
+        }, 1000);
+    }
+
+    // ============================================================
+    // UTILITÁRIOS
+    // ============================================================
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+    function log(msg, erro = false) {
+        const el = document.getElementById('statusLog');
+        const t = new Date().toLocaleTimeString('pt-BR');
+        el.innerHTML = `<div style="color:${erro ? 'red' : '#000'}; border-bottom:1px solid #eee; padding-bottom:2px; margin-bottom:2px;">[${t}] ${msg}</div>` + el.innerHTML;
+    }
+
+    function notificar(titulo, corpo) {
+        if (Notification.permission === "granted") new Notification(titulo, { body: corpo });
+    }
+
+    function atualizarProgresso() {
+        document.getElementById('progressoInfo').textContent =
+            `Posts: ${indiceURL + 1}/${listaURLs.length} | Users restantes: ${listaUsers.length}`;
+    }
+
+    function getDelay() {
+        const mn = parseInt(document.getElementById('delayMin').value) * 1000;
+        const mx = parseInt(document.getElementById('delayMax').value) * 1000;
+        return Math.floor(Math.random() * (mx - mn + 1) + mn);
+    }
+
+    function simularClique(el) {
+        if (!el) return;
+        ['mousedown', 'mouseup', 'click'].forEach(t =>
+            el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }))
+        );
+    }
+
+    // Simula clique em coordenadas absolutas da tela
+    function clicarNaCoordenada(x, y) {
+        const el = document.elementFromPoint(x, y);
+        if (!el) return;
+        ['mousedown', 'mouseup', 'click'].forEach(t =>
+            el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, clientX: x, clientY: y, view: window }))
+        );
+    }
+
+    async function verificarPausa() {
+        if (!pausado) return;
+        log("⏸ PAUSADO.");
+        const btn = document.getElementById('btnPausar');
+        btn.innerText = "▶ RETOMAR";
+        btn.style.background = "#3897f0";
+        while (pausado) await sleep(800);
+        log("▶ Retomado.");
+        btn.innerText = "⏸ PAUSAR";
+        btn.style.background = "#f5a623";
+    }
+
+    // ============================================================
+    // NAVEGAR PARA URL
+    // ============================================================
+    function navegarPara(url) {
+        return new Promise((resolve) => {
+            window.location.href = url;
+            // Aguarda carregamento da página
+            const check = setInterval(() => {
+                if (document.readyState === 'complete') {
+                    clearInterval(check);
+                    setTimeout(resolve, 3000); // Extra 3s para React hidratar
+                }
+            }, 500);
+        });
+    }
+
+    // ============================================================
+    // ENCONTRAR CONTAINER DA IMAGEM DO POST
+    // ============================================================
+    function encontrarImagemPost() {
+        // O container clicável da imagem no modo edição
+        // Após clicar Editar, o Instagram renderiza um div role="button" sem texto que é a área da imagem
+        const candidatos = [...document.querySelectorAll('div[role="button"][tabindex="0"]')];
+        // Filtra pelo que tem dimensão razoável de imagem (> 200px)
+        for (const el of candidatos) {
+            const rect = el.getBoundingClientRect();
+            if (rect.width > 200 && rect.height > 200) return el;
+        }
+        return null;
+    }
+
+    // Gera coordenadas aleatórias DENTRO do bounding rect do elemento,
+    // evitando borda (margem de 20%) para não clicar fora da área útil
+    function coordenadaAleatoria(rect) {
+        const margemX = rect.width * 0.2;
+        const margemY = rect.height * 0.2;
+        const x = rect.left + margemX + Math.random() * (rect.width - margemX * 2);
+        const y = rect.top + margemY + Math.random() * (rect.height - margemY * 2);
+        return { x: Math.floor(x), y: Math.floor(y) };
+    }
+
+    // ============================================================
+    // DIGITAR NO CAMPO (React-compatible)
+    // ============================================================
+    async function digitarNoCampo(campo, texto) {
+        campo.focus();
+        const nativeInputValueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+        nativeInputValueSetter.call(campo, texto);
+        campo.dispatchEvent(new Event('input', { bubbles: true }));
+        campo.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    // ============================================================
+    // AGUARDAR ELEMENTO (polling com timeout)
+    // ============================================================
+    function aguardarElemento(seletor, timeoutMs = 8000, intervalo = 300) {
+        return new Promise((resolve, reject) => {
+            const ini = Date.now();
+            const timer = setInterval(() => {
+                const el = document.querySelector(seletor);
+                if (el) { clearInterval(timer); resolve(el); return; }
+                if (Date.now() - ini > timeoutMs) { clearInterval(timer); reject(new Error(`Timeout: ${seletor}`)); }
+            }, intervalo);
+        });
+    }
+
+    // Aguarda por texto específico em elementos
+    function aguardarElementoPorTexto(seletor, texto, timeoutMs = 8000) {
+        return new Promise((resolve, reject) => {
+            const ini = Date.now();
+            const timer = setInterval(() => {
+                const els = [...document.querySelectorAll(seletor)];
+                const el = els.find(e => e.innerText.trim().toLowerCase().includes(texto.toLowerCase()));
+                if (el) { clearInterval(timer); resolve(el); return; }
+                if (Date.now() - ini > timeoutMs) { clearInterval(timer); reject(new Error(`Timeout texto: ${texto}`)); }
+            }, 300);
+        });
+    }
+
+    // ============================================================
+    // FLUXO: ABRIR 3 PONTOS → EDITAR
+    // ============================================================
+    async function abrirEdicao() {
+        log("🔍 Procurando botão '...' (Mais opções)...");
+
+        // SVG com aria-label="Mais opções"
+        let svgOpcoes = null;
+        try {
+            svgOpcoes = await aguardarElemento('svg[aria-label="Mais opções"]', 10000);
+        } catch {
+            log("❌ Botão '...' não encontrado.", true);
+            return false;
+        }
+
+        const btnOpcoes = svgOpcoes.closest('div[role="button"], button, a') || svgOpcoes.parentElement;
+        simularClique(btnOpcoes);
+        log("✅ Menu de opções aberto.");
+        await sleep(1500);
+
+        // Botão Editar
+        let btnEditar = null;
+        try {
+            btnEditar = await aguardarElementoPorTexto('button, div[role="button"]', 'Editar', 6000);
+        } catch {
+            // Tenta seletor fixo como fallback
+            btnEditar = document.querySelector('button._a9--._ap36._a9_1, button[class*="_a9_1"]');
+        }
+
+        if (!btnEditar) {
+            log("❌ Botão 'Editar' não encontrado.", true);
+            return false;
+        }
+
+        simularClique(btnEditar);
+        log("✅ Clicou em Editar.");
+        await sleep(2500); // Aguarda tela de edição carregar
+        return true;
+    }
+
+    // ============================================================
+    // FLUXO: MARCAR 1 USUÁRIO
+    // ============================================================
+    async function marcarUmUsuario(username) {
+        await verificarPausa();
+
+        // 1. Encontra container da imagem
+        const imgContainer = encontrarImagemPost();
+        if (!imgContainer) {
+            log("❌ Container da imagem não encontrado.", true);
+            return false;
+        }
+
+        // 2. Clica em coordenada ALEATÓRIA da imagem
+        const rect = imgContainer.getBoundingClientRect();
+        const coord = coordenadaAleatoria(rect);
+        log(`🖱 Clicando na imagem em (${coord.x}, ${coord.y})...`);
+        clicarNaCoordenada(coord.x, coord.y);
+        await sleep(2000);
+
+        // 3. Aguarda campo de pesquisa de marcação aparecer
+        // Seletor exato: input[name="userSearchInput"] — único e estável no DOM do Instagram
+        let campoBusca = null;
+        try {
+            campoBusca = await aguardarElemento('input[name="userSearchInput"]', 5000);
+        } catch {
+            log(`⚠️ Campo de busca não apareceu para ${username}. Tentando novamente...`, true);
+            // Segunda tentativa com clique em coordenada diferente
+            const coord2 = coordenadaAleatoria(rect);
+            clicarNaCoordenada(coord2.x, coord2.y);
+            await sleep(2000);
+            try {
+                campoBusca = await aguardarElemento('input[name="userSearchInput"]', 5000);
+            } catch {
+                log(`❌ Pulando ${username} — campo não apareceu.`, true);
+                return false;
+            }
+        }
+
+        // 4. Digita o username
+        const userSemArroba = username.replace('@', '');
+        await digitarNoCampo(campoBusca, userSemArroba);
+        log(`🔎 Buscando: ${userSemArroba}`);
+        await sleep(2500);
+
+        // 5. Seleciona primeiro resultado
+        // Estrutura real: div > div._acmu (username) + span._acmw (nome)
+        // Seletor: div que contém ._acmu (div do username no resultado)
+        let primeiroResultado = null;
+        try {
+            // Aguarda o container do resultado aparecer (div pai clicável que envolve ._acmu e ._acmw)
+            primeiroResultado = await aguardarElemento('div._acmu', 6000);
+            // Sobe para o div clicável pai (o que recebe o clique de seleção)
+            primeiroResultado = primeiroResultado.closest('div[class*="x7a106z"], div[class*="_acmu"]')?.parentElement
+                || primeiroResultado.parentElement?.parentElement
+                || primeiroResultado.parentElement;
+        } catch {
+            log(`⚠️ Nenhum resultado para ${userSemArroba}.`, true);
+            campoBusca.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            return false;
+        }
+
+        simularClique(primeiroResultado);
+        log(`✅ Marcado: @${userSemArroba}`);
+        await sleep(1500);
+        return true;
+    }
+
+    // ============================================================
+    // FLUXO: CLICAR CONCLUÍDO
+    // ============================================================
+    async function clicarConcluido() {
+        log("🏁 Procurando botão 'Concluído'...");
+        let btn = null;
+        try {
+            btn = await aguardarElementoPorTexto('div[role="button"]', 'Concluído', 6000);
+        } catch {
+            log("⚠️ Botão 'Concluído' não encontrado.", true);
+            return false;
+        }
+        simularClique(btn);
+        log("✅ Clicou em Concluído.");
+        await sleep(2000);
+        return true;
+    }
+
+    // ============================================================
+    // FLUXO PRINCIPAL: PROCESSAR UM POST
+    // ============================================================
+    async function processarPost(url) {
+        log(`🌐 Navegando para: ${url.split('/p/')[1] || url}`);
+
+        // Navega para o post
+        if (window.location.href !== url) {
+            window.location.href = url;
+            // O script será reexecutado após reload. O estado é salvo abaixo.
+            salvarEstado();
+            return; // Página vai recarregar
+        }
+
+        await sleep(3000); // Aguarda React hidratar
+
+        // Abre edição
+        const editouOk = await abrirEdicao();
+        if (!editouOk) {
+            log(`❌ Não consegui abrir edição em ${url}`, true);
+            return;
+        }
+
+        // Determina quantos users marcar neste post
+        const qtd = Math.min(tamanhoPorPost, listaUsers.length);
+        let marcados = 0;
+
+        for (let i = 0; i < qtd; i++) {
+            await verificarPausa();
+
+            const username = listaUsers[0]; // Sempre pega o primeiro (remove depois)
+            const ok = await marcarUmUsuario(username);
+
+            if (ok) {
+                listaUsers.shift(); // Remove da lista
+                marcados++;
+                atualizarProgressoTexto();
+                log(`📊 ${marcados}/${qtd} marcados neste post.`);
+            }
+
+            // Delay humano entre marcações
+            if (i < qtd - 1 && listaUsers.length > 0) {
+                const d = getDelay();
+                log(`⏱ Aguardando ${(d/1000).toFixed(1)}s...`);
+                await sleep(d);
+            }
+        }
+
+        // Clica Concluído
+        await clicarConcluido();
+
+        // Aguarda tela de salvar/confirmar edição
+        await sleep(2000);
+
+        // Tenta clicar em "OK", "Salvar" ou similar se aparecer
+        try {
+            const btnSalvar = await aguardarElementoPorTexto('div[role="button"], button', 'ok', 4000);
+            simularClique(btnSalvar);
+            await sleep(1500);
+        } catch { /* Sem modal de confirmação, normal */ }
+
+        log(`✅ Post concluído! ${marcados} usuários marcados.`);
+        notificar("Marcação concluída", `${marcados} usuarios marcados em ${url.split('/p/')[1] || url}`);
+    }
+
+    // ============================================================
+    // EXECUTOR PRINCIPAL
+    // ============================================================
+    async function executarFluxo() {
+        log("▶ Iniciando fluxo de marcação...");
+
+        while (indiceURL < listaURLs.length && listaUsers.length > 0) {
+            await verificarPausa();
+
+            const url = listaURLs[indiceURL];
+            await processarPost(url);
+
+            indiceURL++;
+            atualizarProgressoTexto();
+            salvarEstado(); // Persiste progresso
+
+            if (indiceURL < listaURLs.length && listaUsers.length > 0) {
+                const pausaMs = parseInt(document.getElementById('pausaEntreURLs').value) * 60 * 1000;
+                await contarRegressivo(pausaMs);
+            }
+        }
+
+        if (listaUsers.length === 0) {
+            log("🎉 TODOS OS USUÁRIOS FORAM MARCADOS!");
+            notificar("Robô Marcação", "Todos os usuários marcados!");
+        } else if (indiceURL >= listaURLs.length) {
+            log("⚠️ Acabaram as URLs mas ainda há usuários na lista.");
+        }
+
+        resetarBotoes();
+        limparEstado();
+    }
+
+    // ============================================================
+    // CONTAGEM REGRESSIVA ENTRE POSTS
+    // ============================================================
+    function contarRegressivo(ms) {
+        return new Promise((resolve) => {
+            const btnIniciar = document.getElementById('btnIniciar');
+            let restante = Math.floor(ms / 1000);
+            const timer = setInterval(async () => {
+                if (pausado) { btnIniciar.innerText = "⏸ PAUSADO"; return; }
+                restante--;
+                const m = Math.floor(restante / 60), s = restante % 60;
+                btnIniciar.innerText = `Próximo: ${m}m ${s}s`;
+                btnIniciar.style.background = "#8e8e8e";
+                if (restante <= 0) { clearInterval(timer); btnIniciar.style.background = "#0095f6"; resolve(); }
+            }, 1000);
+        });
+    }
+
+    // ============================================================
+    // PERSISTÊNCIA DE ESTADO (localStorage — sobrevive ao reload)
+    // ============================================================
+    const CHAVE_ESTADO = 'robo_marcacao_estado_v1';
+
+    function salvarEstado() {
+        const estado = {
+            listaURLs,
+            listaUsers,
+            indiceURL,
+            tamanhoPorPost,
+            pausaEntreURLs: parseInt(document.getElementById('pausaEntreURLs').value),
+            delayMin: parseInt(document.getElementById('delayMin').value),
+            delayMax: parseInt(document.getElementById('delayMax').value),
+            ativo: true,
+        };
+        localStorage.setItem(CHAVE_ESTADO, JSON.stringify(estado));
+    }
+
+    function limparEstado() {
+        localStorage.removeItem(CHAVE_ESTADO);
+    }
+
+    function recuperarEstado() {
+        try {
+            const raw = localStorage.getItem(CHAVE_ESTADO);
+            if (!raw) return null;
+            return JSON.parse(raw);
+        } catch { return null; }
+    }
+
+    // ============================================================
+    // ATUALIZAR TEXTO DE PROGRESSO
+    // ============================================================
+    function atualizarProgressoTexto() {
+        document.getElementById('progressoInfo').textContent =
+            `Posts: ${indiceURL + 1}/${listaURLs.length} | Users restantes: ${listaUsers.length}`;
+    }
+
+    // ============================================================
+    // RESETAR BOTÕES
+    // ============================================================
+    function resetarBotoes() {
+        processando = false;
+        pausado = false;
+        const btnI = document.getElementById('btnIniciar');
+        btnI.innerText = "▶ INICIAR";
+        btnI.style.background = "#0095f6";
+        btnI.disabled = false;
+        document.getElementById('btnPausar').style.display = "none";
+    }
+
+    // ============================================================
+    // RETOMAR APÓS RELOAD (estado persistido)
+    // ============================================================
+    window.addEventListener('load', async () => {
+        await sleep(2000); // Aguarda hydration
+        const estado = recuperarEstado();
+        if (!estado || !estado.ativo) return;
+
+        log("🔄 Retomando sessão anterior...");
+
+        listaURLs = estado.listaURLs;
+        listaUsers = estado.listaUsers;
+        indiceURL = estado.indiceURL;
+        tamanhoPorPost = estado.tamanhoPorPost;
+
+        // Preenche interface
+        document.getElementById('listaURLs').value = listaURLs.join('\n');
+        document.getElementById('listaUsers').value = listaUsers.join('\n');
+        document.getElementById('tamanhoPorPost').value = tamanhoPorPost;
+        document.getElementById('pausaEntreURLs').value = estado.pausaEntreURLs;
+        document.getElementById('delayMin').value = estado.delayMin;
+        document.getElementById('delayMax').value = estado.delayMax;
+
+        processando = true;
+        document.getElementById('btnPausar').style.display = "block";
+        atualizarProgressoTexto();
+
+        // Verifica se a URL atual bate com o post esperado
+        const urlEsperada = listaURLs[indiceURL];
+        if (urlEsperada && window.location.href.includes(urlEsperada.split('instagram.com')[1])) {
+            log(`📍 Já estamos no post correto. Continuando...`);
+            await sleep(1500);
+            await processarPost(urlEsperada);
+            indiceURL++;
+            await executarFluxo();
+        } else {
+            log(`🔄 Indo para o post: ${urlEsperada}`);
+            window.location.href = urlEsperada;
+            salvarEstado();
+        }
+    });
+
+    // ============================================================
+    // EVENTOS DOS BOTÕES
+    // ============================================================
+    document.getElementById('btnIniciar').addEventListener('click', async () => {
+        if (processando) return;
+
+        const urlsRaw = document.getElementById('listaURLs').value.trim();
+        const usersRaw = document.getElementById('listaUsers').value.trim();
+
+        if (!urlsRaw) { alert("Cole pelo menos uma URL de post!"); return; }
+        if (!usersRaw) { alert("Cole a lista de usernames!"); return; }
+
+        listaURLs = urlsRaw.split('\n').map(u => u.trim()).filter(u => u.includes('instagram.com/p/'));
+        listaUsers = usersRaw.split('\n').map(u => u.trim().replace(/^@/, '')).filter(Boolean).map(u => '@' + u);
+
+        if (listaURLs.length === 0) { alert("Nenhuma URL válida encontrada!\nFormato: https://www.instagram.com/p/ABC123/"); return; }
+
+        tamanhoPorPost = Math.min(Math.max(parseInt(document.getElementById('tamanhoPorPost').value) || 10, 1), 25);
+        indiceURL = 0;
+        processando = true;
+        pausado = false;
+
+        document.getElementById('btnPausar').style.display = "block";
+        atualizarProgressoTexto();
+
+        // Agendamento?
+        if (document.getElementById('ativarAgendamento').checked) {
+            const ms = msAteAgendamento();
+            if (!ms) { alert("Preencha data e hora do agendamento!"); resetarBotoes(); return; }
+            if (ms <= 0) { alert("⚠️ Horário já passou! Escolha um horário futuro."); resetarBotoes(); return; }
+            log(`📅 Agendado! Aguardando...`);
+            iniciarContagemAgendamento(ms);
+            return;
+        }
+
+        salvarEstado();
+        executarFluxo();
+    });
+
+    document.getElementById('btnPausar').addEventListener('click', () => {
+        pausado = !pausado;
+        const btn = document.getElementById('btnPausar');
+        btn.innerText = pausado ? "▶ RETOMAR" : "⏸ PAUSAR";
+        btn.style.background = pausado ? "#3897f0" : "#f5a623";
+    });
+
+    document.getElementById('btnReset').addEventListener('click', () => {
+        if (!confirm("Resetar tudo? O progresso atual será perdido.")) return;
+        limparEstado();
+        resetarBotoes();
+        listaURLs = []; listaUsers = []; indiceURL = 0; indiceUser = 0;
+        document.getElementById('listaURLs').value = '';
+        document.getElementById('listaUsers').value = '';
+        document.getElementById('progressoInfo').textContent = 'Posts: — | Users: —';
+        document.getElementById('statusLog').innerHTML = 'Status: Resetado.';
+        log("🔄 Reset completo.");
+    });
+
+})();
+
+
