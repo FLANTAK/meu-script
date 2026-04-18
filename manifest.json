@@ -1,0 +1,19 @@
+{
+    "manifest_version": 3,
+    "name": "Sniper Loader",
+    "version": "1.1",
+    "description": "Automação Sniper V1 - 99freelas e Instagram",
+    "permissions": ["storage", "activeTab"],
+    "content_scripts": [
+        {
+            "matches": [
+                "*://*.99freelas.com.br/*",
+                "*://*.instagram.com/*"
+            ],
+            "js": [
+                "content.js"
+            ],
+            "run_at": "document_end"
+        }
+    ]
+}
